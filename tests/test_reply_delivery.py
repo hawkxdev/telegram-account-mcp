@@ -25,7 +25,7 @@ from test_reply_scope import ARGS, COMMAND
 PACKAGE = {
     "chat_id": 101,
     "reply_to": 12,
-    "text": "В 14:00 подойдёт.",
+    "text": "2:00 PM works for me.",
     "filename": "meeting.txt",
     "attachment_text": "Meeting at 14:00",
 }
@@ -100,8 +100,12 @@ class StageTwoTest(unittest.IsolatedAsyncioTestCase):
     async def test_launch_binds_latest_active_owner_command_and_recovers(self):
         transport = TelegramTransport()
         command = (
-            'Отправь ответ на сообщение 12 в чат 101 с текстом "В 14:00 подойдёт." '
+            'Отправь ответ на сообщение 12 в чат 101 с текстом "2:00 PM works for me." '
             'и файлом "meeting.txt" с содержимым "Meeting at 14:00".'
+        )
+        english_command = (
+            'Send a reply to message 12 in chat 101 with text "2:00 PM works for me." '
+            'and file "meeting.txt" containing "Meeting at 14:00".'
         )
         thread = {"threadId": "thread", "projectId": "project", "activeRunId": "run"}
         item = {
@@ -139,7 +143,7 @@ class StageTwoTest(unittest.IsolatedAsyncioTestCase):
 
             server = build_launch_server(SCOPE, False, **launch)
             for key, value in (
-                ("chat_id", 202), ("reply_to", 11), ("text", "Другой ответ"),
+                ("chat_id", 202), ("reply_to", 11), ("text", "A different reply"),
                 ("filename", "other.txt"), ("attachment_text", "Other"),
             ):
                 self.assertTrue((await call(server, PACKAGE | {key: value})).isError)
@@ -165,7 +169,7 @@ class StageTwoTest(unittest.IsolatedAsyncioTestCase):
             transport.readable = True
             read.return_value = {
                 "thread": thread | {"activeRunId": "retry-run"},
-                "items": [item | {"runId": "retry-run", "itemId": "retry-item"}],
+                "items": [item | {"runId": "retry-run", "itemId": "retry-item", "text": english_command}],
             }
             for _ in range(2):
                 receipt = await call(build_launch_server(SCOPE, False, **launch))
@@ -300,7 +304,7 @@ class StageTwoTest(unittest.IsolatedAsyncioTestCase):
                     for field, replacement, reason in (
                         ("chat_id", 202, "chat_not_approved"),
                         ("reply_to", 11, "reply_package_not_approved"),
-                        ("text", "В 15:00 подойдёт.", "reply_package_not_approved"),
+                        ("text", "3:00 PM works for me.", "reply_package_not_approved"),
                         ("filename", "another.txt", "reply_package_not_approved"),
                         ("attachment_text", "Meeting at 15:00", "reply_package_not_approved"),
                     ):

@@ -5,7 +5,7 @@ import os
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
@@ -21,12 +21,12 @@ from .telegram_limits import GuardedTelegramClient, TelegramLimits, TelegramRate
 
 FIXTURE = {
     101: [
-        (10, False, "Здравствуйте! Подтвердите, пожалуйста, встречу в четверг."),
-        (11, True, "Проверю расписание и напишу."),
-        (12, False, "Подойдёт 14:00?"),
-        (13, False, "Могу также в пятницу."),
+        (10, False, "Could you confirm Thursday's meeting?"),
+        (11, True, "I'll check my schedule and get back to you."),
+        (12, False, "Does 2:00 PM work for you?"),
+        (13, False, "I'm also available on Friday."),
     ],
-    202: [(11, False, "Обсудим смету завтра.")],
+    202: [(11, False, "Let's discuss the estimate tomorrow.")],
 }
 
 
@@ -39,7 +39,8 @@ class Reply:
     attachment: bytes
 
 
-FIXTURE_APPROVAL = Reply(101, 12, "В 14:00 подойдёт.", "meeting.txt", b"Meeting at 14:00")
+FIXTURE_APPROVAL = Reply(101, 12, "2:00 PM works for me.", "meeting.txt", b"Meeting at 14:00")
+_FIXTURE_APPROVAL_RU = replace(FIXTURE_APPROVAL, text="В 14:00 подойдёт.")
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,7 @@ class SyntheticTelegram:
         self.attempted = False
 
     def send_reply(self, reply: Reply) -> int:
-        if reply != FIXTURE_APPROVAL:
+        if reply not in (FIXTURE_APPROVAL, _FIXTURE_APPROVAL_RU):
             raise PermissionError
         if self.attempted:
             if self.deliveries == [reply]:
@@ -150,7 +151,7 @@ class SyntheticTelegram:
         if self.fl_fixture and scope.chat_id == 303:
             return [
                 Message(id=message_id, date=datetime(2026, 1, 8, tzinfo=UTC),
-                        outgoing=False, text="Получен заказ на автоматизацию реестра.",
+                        outgoing=False, text="New order for automating a register.",
                         links=("https://www.fl.ru/projects/?project_id=4826137",))
                 for message_id in (10, 11)
                 if scope.first_id <= message_id <= scope.last_id

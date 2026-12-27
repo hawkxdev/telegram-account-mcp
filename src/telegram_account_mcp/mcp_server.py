@@ -251,11 +251,15 @@ def build_launch_server(
             json.dumps(value, ensure_ascii=False)
             for value in (reply.text, reply.filename, reply.attachment.decode("utf-8"))
         )
-        expected = (
+        english = (
+            f"Send a reply to message {reply.reply_to} in chat {reply.chat_id} "
+            f"with text {caption} and file {filename} containing {attachment}."
+        )
+        russian = (
             f"Отправь ответ на сообщение {reply.reply_to} в чат {reply.chat_id} "
             f"с текстом {caption} и файлом {filename} с содержимым {attachment}."
         )
-        if current.text != expected:
+        if current.text not in (english, russian):
             return None
         identity = json.dumps((current.project_id, current.thread_id, current.item_id, account_id))
         return AuthorizedReply(sha256(identity.encode("utf-8")).hexdigest(), account_id, reply)

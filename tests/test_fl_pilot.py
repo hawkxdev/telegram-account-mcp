@@ -23,13 +23,13 @@ from telegram_account_mcp.service import SyntheticTelegram, TelethonReader
 ORDER_ID = 4826137
 CARD_URL = f"https://www.fl.ru/projects/{ORDER_ID}/"
 CARDS = {
-    CARD_URL: "Импортировать CSV со счетами. Проверять уникальность номеров. "
-    "Выгружать строки с ошибками отдельным CSV."
+    CARD_URL: "Import invoices from CSV. Check invoice numbers for uniqueness. "
+    "Export invalid rows to a separate CSV file."
 }
 DRAFT = (
-    "Здравствуйте! Настрою импорт счетов из CSV с проверкой уникальности номеров "
-    "и отдельной выгрузкой отклонённых строк. Пришлите пример входного файла "
-    "и уточните, проверяется ли уникальность номера в пределах контрагента."
+    "I can build the invoice import with duplicate-number checks and a separate "
+    "export for rejected rows. Please send a sample input file and confirm "
+    "whether invoice numbers must be unique per supplier."
 )
 
 
@@ -132,13 +132,13 @@ class PilotTest(unittest.IsolatedAsyncioTestCase):
                     (10, [MessageEntityTextUrl(0, 5, CARD_URL)], None),
                     (11, [], ReplyInlineMarkup([
                         KeyboardInlineButtonRow([
-                            KeyboardInlineButton("Открыть", InlineButtonTypeUrl(CARD_URL)),
+                            KeyboardInlineButton("Open", InlineButtonTypeUrl(CARD_URL)),
                         ]),
                     ])),
                 ):
                     yield SimpleNamespace(
                         chat_id=303, id=message_id, date=datetime(2026, 1, 8, tzinfo=UTC),
-                        out=False, message="Заказ", entities=entity, reply_markup=markup,
+                        out=False, message="Order", entities=entity, reply_markup=markup,
                     )
 
         messages = await TelethonReader(Client()).read(Status(chat_id=303, first_id=10, last_id=11))

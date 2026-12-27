@@ -67,6 +67,13 @@ class T3SourceTest(unittest.IsolatedAsyncioTestCase):
                              OwnerCommand("project", "thread", "item", owner["text"]))
 
         with patch.object(T3CommandSource, "_read", new_callable=AsyncMock) as read_tool:
+            english_relay = relay | {"text": "Carry out Telegram instruction item."}
+            read_tool.side_effect = [
+                {"thread": executor, "items": [english_relay]}, {"thread": origin, "items": [owner]},
+            ]
+            self.assertEqual(await source.read_current_approval(),
+                             OwnerCommand("project", "thread", "item", owner["text"]))
+            read_tool.side_effect = None
             for changes in (
                 {"senderThreadId": None}, {"creationSource": "web"}, {"visibility": "inherited"},
                 {"runId": "previous"}, {"textTruncated": True}, {"sourceThreadId": "another"},
@@ -216,6 +223,16 @@ class T3SourceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await source.read_current_command(allow_batch_confirmation=True, batch_start_at=5),
                              ("restart", command))
             read.assert_awaited_with(beforePosition=4, limit=20, view="messages")
+
+            english = command.replace("Выполни Telegram ", "Run Telegram ", 1)
+            english_owner = owner | {"text": "Restarted. Continue with calls, skip the first 5 reads."}
+            english_offer = offer | {"text": f"Read this batch.\n\n```telegram\n{english}\n```"}
+            english_approval = approval | {"text": "I confirm."}
+            english_relay = relay | {"text": "Continue the approved Telegram read at index 5 for instruction approve."}
+            read.side_effect = [current | {"items": [english_owner]},
+                                history | {"items": [english_offer, english_approval, english_relay]}]
+            self.assertEqual(await source.read_current_command(allow_batch_confirmation=True, batch_start_at=5),
+                             ("restart", english))
 
             queued = relay | {
                 "itemId": "new-relay", "runId": "active", "position": 5,
