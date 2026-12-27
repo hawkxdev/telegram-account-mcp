@@ -58,9 +58,9 @@ class ClientFixture:
     def __init__(self):
         self.account_id = ACCOUNT
         self.messages = {
-            (CHAT, 11): message(CHAT, 11, "Подготовлю план.", out=True),
-            (CHAT, 12): message(CHAT, 12, "Жду план."),
-            (202, 13): message(202, 13, "Другая переписка."),
+            (CHAT, 11): message(CHAT, 11, "I'll prepare the plan.", out=True),
+            (CHAT, 12): message(CHAT, 12, "I'm waiting for the plan."),
+            (202, 13): message(202, 13, "A different conversation."),
         }
         self.queue = {}
         self.lookups = []
@@ -72,14 +72,14 @@ class ClientFixture:
         self.fail_send = False
 
     async def get_me(self):
-        return tl.User(self.account_id, first_name="Сергей")
+        return tl.User(self.account_id, first_name="Daniel")
 
     async def get_input_entity(self, chat_id):
         return tl.InputPeerUser(chat_id, 1)
 
     async def get_entity(self, peer):
         return tl.User(utils.get_peer_id(peer), access_hash=1, bot=True, username="calendar_helper",
-                       first_name="Календарь")
+                       first_name="Calendar")
 
     async def get_messages(self, peer, *, ids):
         self.lookups.append((utils.get_peer_id(peer), ids))
@@ -237,7 +237,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.writes, [])
 
     async def test_mcp_applies_exact_command_and_reuses_verified_attempt(self):
-        payload = {"action": "send", "chat_id": CHAT, "text": "Отчёт готов."}
+        payload = {"action": "send", "chat_id": CHAT, "text": "The report is ready."}
         self.source.approve(payload)
         global_server = build_server(Status(chat_id=CHAT, first_id=11, last_id=12),
                                      TelethonReader(self.client), operations=self.service(),
@@ -248,7 +248,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result.isError, result.content)
                 self.assertEqual(result.structuredContent["state"], "verified")
                 self.assertEqual(result.structuredContent["data"]["message_id"], 30)
-        self.assertEqual(self.client.writes, [("send", CHAT, "Отчёт готов.")])
+        self.assertEqual(self.client.writes, [("send", CHAT, "The report is ready.")])
 
     async def test_mcp_binds_plain_owner_reply_to_one_visible_operation(self):
         source = T3CommandSource("http://127.0.0.1:3773/mcp", "fixture", "thread", None)
@@ -258,11 +258,11 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
                               global_catalog=True, selected_fragment=False)
         document = tl.Document(1, 2, b"", DATE, "text/plain", 5, 1,
                                [tl.DocumentAttributeFilename("meeting.txt")])
-        self.client.messages[(CHAT, 51)] = message(CHAT, 51, "Протокол", media=tl.MessageMediaDocument(
+        self.client.messages[(CHAT, 51)] = message(CHAT, 51, "Meeting minutes", media=tl.MessageMediaDocument(
             document=document,
         ))
         attachment = {"action": "attachment", "chat_id": CHAT, "message_id": 51}
-        send = {"action": "send", "chat_id": CHAT, "text": "Отчёт готов."}
+        send = {"action": "send", "chat_id": CHAT, "text": "The report is ready."}
         visible = {"sourceThreadId": "thread", "visibility": "local", "status": "completed",
                    "textTruncated": False, "nextTextOffset": None}
         offer = visible | {"type": "assistant_message", "createdBy": "agent", "creationSource": "provider",
@@ -271,9 +271,10 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
                            "itemId": "approval", "runId": "active", "position": 2}
         thread = {"threadId": "thread", "projectId": "project", "activeRunId": "active"}
 
-        def proposal(payload):
-            command = f"Выполни Telegram {ACCOUNT} {json.dumps(payload, ensure_ascii=False)}"
-            return offer | {"text": f"Предлагаю выполнить эту операцию.\n\n```telegram\n{command}\n```"}
+        def proposal(payload, *, english=False):
+            prefix = "Run Telegram" if english else "Выполни Telegram"
+            command = f"{prefix} {ACCOUNT} {json.dumps(payload, ensure_ascii=False)}"
+            return offer | {"text": f"Proposed operation.\n\n```telegram\n{command}\n```"}
 
         async with create_connected_server_and_client_session(server) as session:
             with patch.object(T3CommandSource, "_read", new_callable=AsyncMock) as read:
@@ -290,6 +291,11 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
                     read.return_value = {"thread": thread, "items": items}
                     refused = await session.call_tool("telegram_read", {"operation": attachment})
                     self.assertTrue(refused.isError)
+                approved = owner | {"text": "Proceed."}
+                prepared = proposal(attachment, english=True)
+                read.return_value = {"thread": thread, "items": [prepared, owner | {"text": "Do not proceed."}]}
+                refused = await session.call_tool("telegram_read", {"operation": attachment})
+                self.assertTrue(refused.isError)
                 read.return_value = {"thread": thread, "items": [prepared, approved]}
                 changed = await session.call_tool("telegram_read", {"operation": attachment | {"message_id": 52}})
                 self.assertTrue(changed.isError)
@@ -300,10 +306,16 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
 
                 payment = {"action": "pay_stars", "chat_id": CHAT, "message_id": 51,
                            "recipient_id": 202, "stars": 1}
-                read.return_value = {"thread": thread, "items": [proposal(payment), approved]}
+                payment_offer = proposal(payment, english=True)
+                read.return_value = {"thread": thread, "items": [payment_offer, approved]}
                 refused = await session.call_tool("telegram_apply", {"operation": payment})
                 self.assertTrue(refused.isError)
                 self.assertIn("trusted_owner_approval_unavailable", refused.content[0].text)
+                read.return_value = {"thread": thread, "items": [
+                    payment_offer, owner | {"text": "I confirm the payment."},
+                ]}
+                grant = await source.read_current_approval(allow_operation_confirmation=True)
+                self.assertTrue(command_matches(grant.text, ACCOUNT, parse_operation(json.dumps(payment), write=True)))
 
                 read.return_value = {"thread": thread, "items": [proposal(send), approved]}
                 refused = await session.call_tool("telegram_apply", {"operation": send})
@@ -311,14 +323,17 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.client.writes, [])
                 approved = owner | {"itemId": "send-approval", "text": "Да, отправляй."}
                 read.return_value = {"thread": thread, "items": [proposal(send), approved]}
-                changed = await session.call_tool("telegram_apply", {"operation": send | {"text": "Другой текст."}})
+                changed = await session.call_tool("telegram_apply", {"operation": send | {"text": "A different message."}})
                 self.assertTrue(changed.isError)
-                for _ in range(2):
+                for english, reply in ((False, "Да, отправляй."), (True, "Send it.")):
+                    read.return_value = {"thread": thread, "items": [
+                        proposal(send, english=english), approved | {"text": reply},
+                    ]}
                     result = await session.call_tool("telegram_apply", {"operation": send})
                     self.assertFalse(result.isError, result.content)
                     self.assertEqual(result.structuredContent["state"], "verified")
         self.assertEqual(self.client.downloads, [51])
-        self.assertEqual(self.client.writes, [("send", CHAT, "Отчёт готов.")])
+        self.assertEqual(self.client.writes, [("send", CHAT, "The report is ready.")])
 
     async def test_global_catalog_hides_selected_fragment_and_checks_authority_before_connect(self):
         scope = Status(chat_id=CHAT, first_id=11, last_id=12)
@@ -340,7 +355,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status.structuredContent, {"status": "ready"})
                 for tool in ("telegram_read", "telegram_apply"):
                     result = await session.call_tool(tool, {"operation": payload if tool == "telegram_read" else {
-                        "action": "send", "chat_id": 202, "text": "Не подтверждено.",
+                        "action": "send", "chat_id": 202, "text": "Unconfirmed.",
                     }})
                     self.assertTrue(result.isError)
                     self.assertIn("trusted_owner_approval_unavailable", result.content[0].text)
@@ -436,7 +451,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_read_batch_rejects_writes_nested_batches_and_file_downloads(self):
         for action in (
-            {"action": "send", "chat_id": CHAT, "text": "План."},
+            {"action": "send", "chat_id": CHAT, "text": "The plan."},
             {"action": "read_batch", "operations": [{"action": "account"}]},
             {"action": "attachment", "chat_id": CHAT, "message_id": 11},
         ):
@@ -444,7 +459,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
                 parse_operation(json.dumps({"action": "read_batch", "operations": [action]}), write=False)
 
     async def test_journal_reconciles_known_delivery_after_read_failure(self):
-        payload = {"action": "send", "chat_id": CHAT, "text": "Направляю план."}
+        payload = {"action": "send", "chat_id": CHAT, "text": "Here is the plan."}
         self.client.fail_confirmation = True
         first = await self.invoke(payload)
         self.assertEqual(first.state, "unconfirmed")
@@ -457,24 +472,24 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_journal_does_not_retry_lost_send_acknowledgement(self):
         self.client.fail_send = True
-        payload = {"action": "send", "chat_id": CHAT, "text": "Смета отправлена."}
+        payload = {"action": "send", "chat_id": CHAT, "text": "The estimate has been sent."}
         self.assertEqual((await self.invoke(payload)).state, "unconfirmed")
         self.assertEqual((await self.invoke(payload, item_id="retry")).state, "unconfirmed")
         self.assertEqual(len(self.client.writes), 1)
-        self.assertNotIn("Смета".encode(), self.path.read_bytes())
+        self.assertNotIn("estimate".encode(), self.path.read_bytes())
 
     async def test_journal_rejects_a_payload_changed_under_an_existing_command_id(self):
-        payload = {"action": "send", "chat_id": CHAT, "text": "Заказ собран."}
+        payload = {"action": "send", "chat_id": CHAT, "text": "The order is ready."}
         self.assertEqual((await self.invoke(payload)).state, "verified")
         with self.assertRaises(PermissionError):
-            await self.invoke(payload | {"text": "Чужой текст."})
-        self.assertEqual(self.client.writes, [("send", CHAT, "Заказ собран.")])
+            await self.invoke(payload | {"text": "A message from someone else."})
+        self.assertEqual(self.client.writes, [("send", CHAT, "The order is ready.")])
 
     async def test_protected_attachment_is_rejected_before_download(self):
         file = tl.Document(1, 2, b"", DATE, "text/plain", 5, 1,
                            [tl.DocumentAttributeFilename("meeting.txt")])
         item = message(
-            CHAT, 51, "Протокол", media=tl.MessageMediaDocument(document=file), noforwards=True,
+            CHAT, 51, "Meeting minutes", media=tl.MessageMediaDocument(document=file), noforwards=True,
         )
         self.client.messages[(CHAT, 51)] = item
         with self.assertRaises(OperationRejected):
@@ -491,7 +506,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         src = transfer / "meeting.txt"
         src.write_bytes(b"hello")
         src.chmod(0o600)
-        send = {"action": "send", "chat_id": CHAT, "text": "Файл встречи",
+        send = {"action": "send", "chat_id": CHAT, "text": "Meeting file",
                 "local_attachment": {"filename": src.name, "sha256": sha256(b"hello").hexdigest()}}
         src.write_bytes(b"new")
         with self.assertRaises(OperationRejected):
@@ -511,7 +526,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({path.name for path in transfer.iterdir()}, {"meeting.txt", "received.txt"})
 
     async def test_media_rate_limit_before_submission_allows_the_same_authorized_send(self):
-        payload = {"action": "send", "chat_id": CHAT, "text": "Файл встречи",
+        payload = {"action": "send", "chat_id": CHAT, "text": "Meeting file",
                    "attachment": {"filename": "meeting.txt", "content_base64": "aGVsbG8="}}
         send = self.client.send_file
         self.client.send_file = AsyncMock(side_effect=TelegramRateLimited("telegram_rate_limited retry_after=1"))
@@ -542,17 +557,17 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
     def test_file_deadline_covers_paced_upload_and_verification(self):
         part_bytes = utils.get_appropriated_part_size(MAX_LOCAL_ATTACHMENT_BYTES) * 1024
         transfers = 2 * ((MAX_LOCAL_ATTACHMENT_BYTES + part_bytes - 1) // part_bytes)
-        payload = {"action": "send", "chat_id": CHAT, "text": "Файл встречи",
+        payload = {"action": "send", "chat_id": CHAT, "text": "Meeting file",
                    "local_attachment": {"filename": "meeting.txt", "sha256": "b" * 64}}
         self.assertGreater(_write_timeout(parse_operation(json.dumps(payload), write=True)), transfers)
-        self.assertLess(_write_timeout(parse_operation('{"action":"send","chat_id":101,"text":"План"}', write=True)),
+        self.assertLess(_write_timeout(parse_operation('{"action":"send","chat_id":101,"text":"Plan"}', write=True)),
                         transfers)
 
     async def test_rejects_changed_edit_delete_and_foreign_peer(self):
         info = await self.observe("message", chat_id=CHAT, message_id=11)
         with self.assertRaises(OperationRejected):
             await self.invoke({"action": "edit", "chat_id": CHAT, "message_id": 11,
-                               "expected_text": "Чужой текст", "text": "Новый план"})
+                               "expected_text": "A message from someone else", "text": "A new plan"})
         self.client.messages[(CHAT, 11)] = self.client.messages[(202, 13)]
         with self.assertRaises(OperationRejected):
             await self.invoke({"action": "delete", "chat_id": CHAT, "message_id": 11,
@@ -561,13 +576,13 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_edits_forwards_and_deletes_bound_message(self):
         revision = {"action": "edit", "chat_id": CHAT, "message_id": 11,
-                    "expected_text": "Подготовлю план.", "text": "План готов."}
+                    "expected_text": "I'll prepare the plan.", "text": "The plan is ready."}
         self.assertEqual((await self.invoke(revision, item_id="edit")).state, "verified")
         info = await self.observe("message", chat_id=CHAT, message_id=11)
         forward = {"action": "forward", "chat_id": CHAT, "message_id": 11, "to_chat_id": 202,
                    "expected_sha256": info.data["sha256"]}
         self.assertEqual((await self.invoke(forward, item_id="forward")).state, "verified")
-        self.assertEqual(self.client.messages[(202, 30)].message, "План готов.")
+        self.assertEqual(self.client.messages[(202, 30)].message, "The plan is ready.")
         delete = {"action": "delete", "chat_id": CHAT, "message_id": 11,
                   "expected_sha256": info.data["sha256"], "for_everyone": False}
         self.assertEqual((await self.invoke(delete, item_id="delete")).state, "verified")
@@ -587,10 +602,10 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.client.handler[fn.messages.DeleteMessagesRequest] = lose_connection_before_deleting
         self.assertEqual((await self.invoke(payload, item_id="delete")).state, "unconfirmed")
         self.assertEqual(calls, [[11]])
-        self.client.messages[(CHAT, 11)].message = "Текст изменился."
+        self.client.messages[(CHAT, 11)].message = "The text changed."
         self.assertEqual((await self.invoke(payload, item_id="retry")).state, "unconfirmed")
         self.assertEqual(calls, [[11]])
-        self.client.messages[(CHAT, 11)].message = "Подготовлю план."
+        self.client.messages[(CHAT, 11)].message = "I'll prepare the plan."
         del self.client.handler[fn.messages.DeleteMessagesRequest]
         self.assertEqual((await self.invoke(payload, item_id="retry")).state, "verified")
         result = await self.invoke(payload, item_id="retry")
@@ -618,7 +633,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         channel_id = utils.get_peer_id(peer)
         self.client.get_input_entity = AsyncMock(return_value=peer)
         self.client.messages[(channel_id, 11)] = tl.Message(
-            11, tl.PeerChannel(404), date=DATE, message="Сообщение канала", out=True,
+            11, tl.PeerChannel(404), date=DATE, message="Channel post", out=True,
         )
         exported = await self.observe("message", chat_id=channel_id, message_id=11)
         payload = {"action": "delete", "chat_id": channel_id, "message_id": 11,
@@ -639,8 +654,8 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests, [(404, [11])])
 
     async def test_mcp_delete_recovery_through_guarded_telethon(self):
-        user = tl.User(ACCOUNT, is_self=True, access_hash=1, first_name="Сергей")
-        item = message(ACCOUNT, 11, "План встречи.", out=True)
+        user = tl.User(ACCOUNT, is_self=True, access_hash=1, first_name="Daniel")
+        item = message(ACCOUNT, 11, "Meeting agenda.", out=True)
         original = item.message
         present = True
         requests = []
@@ -715,7 +730,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
                 journal.claim("prior-attempt", sha256(canonical.encode()).hexdigest())
                 self.source.approve(deletion, "recovery")
 
-                item.message = "Время встречи изменилось."
+                item.message = "The meeting time changed."
                 blocked = await session.call_tool("telegram_apply", {"operation": deletion})
                 self.assertFalse(blocked.isError, blocked.content)
                 self.assertEqual(blocked.structuredContent["state"], "unconfirmed")
@@ -734,7 +749,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_schedule_observation_cancellation_and_past_time_refusal(self):
         when = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
-        payload = {"action": "send", "chat_id": CHAT, "text": "Напомню о встрече.",
+        payload = {"action": "send", "chat_id": CHAT, "text": "I'll remind you about the meeting.",
                    "scheduled_at": when.isoformat()}
         result = await self.invoke(payload, item_id="scheduled")
         self.assertEqual(result.state, "verified")
@@ -786,7 +801,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.client.messages[(CHAT, 13)] = tl.MessageService(
             13, tl.PeerUser(CHAT), date=DATE, action=tl.MessageActionPinMessage(),
         )
-        self.client.messages[(CHAT, 14)] = message(CHAT, 14, "Следующее сообщение.")
+        self.client.messages[(CHAT, 14)] = message(CHAT, 14, "The next message.")
 
         first = await self.observe("events", chat_id=CHAT, after_id=12, limit=1)
         self.assertEqual(first.data["next_after_id"], 13)
@@ -803,16 +818,16 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
     async def test_archive_poll_and_bot_callback(self):
         payload = {"action": "archive", "chat_id": CHAT}
         self.assertEqual((await self.invoke(payload, item_id="archive")).state, "acknowledged")
-        poll = {"action": "create_poll", "chat_id": CHAT, "question": "Когда встречаемся?",
-                "options": ["Четверг", "Пятница"]}
+        poll = {"action": "create_poll", "chat_id": CHAT, "question": "When should we meet?",
+                "options": ["Thursday", "Friday"]}
         self.assertEqual((await self.invoke(poll, item_id="poll")).state, "verified")
         data = (await self.observe("poll", chat_id=CHAT, message_id=40)).data
         vote = {"action": "vote_poll", "chat_id": CHAT, "message_id": 40,
-                "poll_sha256": data["sha256"], "options": ["Пятница"]}
+                "poll_sha256": data["sha256"], "options": ["Friday"]}
         self.assertEqual((await self.invoke(vote, item_id="vote")).state, "acknowledged")
         self.assertEqual(self.client.writes[-1], ("vote", [b"\x01"]))
-        button = tl.KeyboardInlineButton("Показать календарь", tl.InlineButtonTypeCallback(b"calendar"))
-        msg = message(CHAT, 52, "Выберите действие.", reply_markup=tl.ReplyInlineMarkup([
+        button = tl.KeyboardInlineButton("Show the calendar", tl.InlineButtonTypeCallback(b"calendar"))
+        msg = message(CHAT, 52, "Choose an action.", reply_markup=tl.ReplyInlineMarkup([
             tl.KeyboardButtonRow([button]),
         ]))
         self.client.messages[(CHAT, 52)] = msg
@@ -830,12 +845,12 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
     async def test_calls_stories_and_mini_app_return_bounded_projection(self):
         calls = await self.observe("calls")
         self.assertEqual(calls.data["calls"][0]["duration"], 30)
-        story = tl.StoryItem(5, DATE, DATE + timedelta(days=1), tl.MessageMediaEmpty(), caption="С выставки")
+        story = tl.StoryItem(5, DATE, DATE + timedelta(days=1), tl.MessageMediaEmpty(), caption="From the exhibition")
         self.client.handler[fn.stories.GetStoriesByIDRequest] = lambda request: SimpleNamespace(stories=[story])
         result = await self.observe("story", chat_id=CHAT, story_id=5)
-        self.assertEqual(result.data["caption"], "С выставки")
+        self.assertEqual(result.data["caption"], "From the exhibition")
         self.client.handler[fn.messages.GetBotAppRequest] = lambda request: tl.messages.BotApp(
-            tl.BotApp(4, 987654, "schedule", "Календарь", "Расписание", tl.PhotoEmpty(1), 0),
+            tl.BotApp(4, 987654, "schedule", "Calendar", "Schedule", tl.PhotoEmpty(1), 0),
             inactive=True, request_write_access=True,
         )
         app = await self.observe("prepare_mini_app", bot_id=CHAT, short_name="schedule")
@@ -847,7 +862,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
     async def test_directory_topics_and_participants_keep_target_and_page_size(self):
         group = -1000000000202
         peer = tl.InputPeerChannel(202, 1)
-        title = "Клуб путешественников"
+        title = "Travel Club"
         entity = tl.Channel(202, title, tl.ChatPhotoEmpty(), DATE, access_hash=1)
         self.client.get_input_entity = AsyncMock(return_value=peer)
         self.client.get_entity = AsyncMock(return_value=entity)
@@ -859,12 +874,12 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
 
         async def participants(resolved_peer, *, limit, search):
             fetched.append(("participants", utils.get_peer_id(resolved_peer), limit, search))
-            yield tl.User(201, first_name="Анна")
+            yield tl.User(201, first_name="Anna")
 
         def topics(request):
             fetched.append(("topics", utils.get_peer_id(request.peer), request.limit, request.q))
             topic = tl.ForumTopic(
-                id=4, date=DATE, peer=tl.PeerChannel(202), title="Маршруты", icon_color=0,
+                id=4, date=DATE, peer=tl.PeerChannel(202), title="Routes", icon_color=0,
                 top_message=7, read_inbox_max_id=6, read_outbox_max_id=6, unread_count=1,
                 unread_mentions_count=0, unread_reactions_count=0, unread_poll_votes_count=0,
                 from_id=tl.PeerUser(201), notify_settings=tl.PeerNotifySettings(),
@@ -880,16 +895,16 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_entity.assert_awaited_once_with("@travel_club")
         self.assertEqual(resolved.data["id"], group)
         self.assertEqual((await self.observe("chat", chat_id=group)).data["name"], title)
-        self.assertEqual((await self.observe("topics", chat_id=group, limit=2, search="Маршрут")).data,
-                         {"topics": [{"id": 4, "title": "Маршруты"}]})
-        members = await self.observe("participants", chat_id=group, limit=3, search="Ан")
+        self.assertEqual((await self.observe("topics", chat_id=group, limit=2, search="Route")).data,
+                         {"topics": [{"id": 4, "title": "Routes"}]})
+        members = await self.observe("participants", chat_id=group, limit=3, search="An")
         self.assertEqual([person["id"] for person in members.data["participants"]], [201])
-        self.assertEqual(fetched, [("dialogs", 2, 1), ("topics", group, 2, "Маршрут"),
-                                   ("participants", group, 3, "Ан")])
+        self.assertEqual(fetched, [("dialogs", 2, 1), ("topics", group, 2, "Route"),
+                                   ("participants", group, 3, "An")])
 
     async def test_account_inventory_and_revocation_preserve_current_session_and_payment_scope(self):
-        current = SimpleNamespace(hash=7, current=True, device_model="Рабочий Mac", app_name="Telegram", date_active=DATE)
-        other = SimpleNamespace(hash=9, current=False, device_model="Планшет", app_name="Telegram", date_active=DATE)
+        current = SimpleNamespace(hash=7, current=True, device_model="Work Mac", app_name="Telegram", date_active=DATE)
+        other = SimpleNamespace(hash=9, current=False, device_model="Tablet", app_name="Telegram", date_active=DATE)
         sessions = {7: current, 9: other}
         revoked = []
 
@@ -898,9 +913,9 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
             del sessions[request.hash]
             return True
 
-        contact = tl.User(201, first_name="Анна", phone="0000000")
+        contact = tl.User(201, first_name="Anna", phone="0000000")
         stars = SimpleNamespace(balance=tl.StarsAmount(41, 500000000))
-        subscription = SimpleNamespace(peer=tl.PeerUser(301), title="Клуб", until_date=DATE,
+        subscription = SimpleNamespace(peer=tl.PeerUser(301), title="Club", until_date=DATE,
                                        pricing=SimpleNamespace(amount=9, period=2592000), canceled=False)
         self.client.handler.update({
             fn.contacts.GetContactsRequest: lambda request: SimpleNamespace(users=[contact]),
@@ -922,7 +937,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.invoke({"action": "revoke_session", "session_id": 9}, item_id="old")).state, "verified")
         self.assertEqual(revoked, [9])
         self.assertEqual(set(sessions), {7})
-        profile = await self.invoke({"action": "update_profile", "first_name": "Александр"}, item_id="profile")
+        profile = await self.invoke({"action": "update_profile", "first_name": "Alex"}, item_id="profile")
         self.assertEqual((profile.state, profile.data["account_id"]), ("acknowledged", ACCOUNT))
         self.assertEqual((await self.observe("stars_balance")).data, {"stars": 41, "nanos": 500000000})
         observed = (await self.observe("stars_subscriptions")).data
@@ -955,8 +970,8 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_settings_and_membership_issue_exact_requests(self):
         group = -1000000000202
         peer = tl.InputPeerChannel(202, 1)
-        title = "Клуб путешественников"
-        entity = tl.Channel(202, "Клуб", tl.ChatPhotoEmpty(), DATE, access_hash=1)
+        title = "Travel Club"
+        entity = tl.Channel(202, "Club", tl.ChatPhotoEmpty(), DATE, access_hash=1)
         settings = tl.PeerNotifySettings(show_previews=True, silent=False)
         requests = []
 
@@ -995,7 +1010,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
             ("leave_channel", group, {}, fn.channels.LeaveChannelRequest),
             ("block", CHAT, {}, fn.contacts.BlockRequest),
             ("unblock", CHAT, {}, fn.contacts.UnblockRequest),
-            ("add_contact", CHAT, {"first_name": "Марина"}, fn.contacts.AddContactRequest),
+            ("add_contact", CHAT, {"first_name": "Maya"}, fn.contacts.AddContactRequest),
             ("remove_contact", CHAT, {}, fn.contacts.DeleteContactsRequest),
         ]
         for action, chat, fields, request_type in cases:
@@ -1009,7 +1024,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
                          (title, DATE, 202))
         self.assertEqual((requests[4].id.user_id, requests[5].id.user_id), (CHAT, CHAT))
         self.assertEqual((requests[6].id.user_id, requests[6].first_name, requests[7].id[0].user_id),
-                         (CHAT, "Марина", CHAT))
+                         (CHAT, "Maya", CHAT))
         self.assertFalse(requests[6].add_phone_privacy_exception)
         restored = await self.invoke({"action": "unarchive", "chat_id": group}, item_id="unarchive")
         self.assertEqual(restored.state, "acknowledged")
@@ -1067,12 +1082,12 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((requests[0].msg_id, requests[0].reaction[0].emoticon), (12, "👍"))
         self.assertEqual([(item.id, item.unpin) for item in requests[1:3]], [(12, False), (12, True)])
         self.client.send_read_acknowledge.assert_awaited_once_with(tl.InputPeerUser(CHAT, 1), max_id=12)
-        draft = await self.invoke({"action": "save_draft", "chat_id": CHAT, "text": "К встрече", "reply_to": 12}, item_id="draft")
+        draft = await self.invoke({"action": "save_draft", "chat_id": CHAT, "text": "For the meeting", "reply_to": 12}, item_id="draft")
         self.assertEqual(draft.state, "verified")
-        self.assertEqual((requests[-1].message, requests[-1].reply_to.reply_to_msg_id), ("К встрече", 12))
+        self.assertEqual((requests[-1].message, requests[-1].reply_to.reply_to_msg_id), ("For the meeting", 12))
         cleared = await self.invoke({"action": "save_draft", "chat_id": CHAT, "text": ""}, item_id="clear-draft")
         self.assertEqual(cleared.state, "verified")
-        self.client.queue[(CHAT, 40)] = message(CHAT, 40, "Напоминание", out=True)
+        self.client.queue[(CHAT, 40)] = message(CHAT, 40, "Reminder", out=True)
         queued, = (await self.observe("scheduled", chat_id=CHAT)).data["messages"]
         payload = {"action": "send_scheduled", "chat_id": CHAT, "message_id": 40,
                    "expected_sha256": queued["sha256"]}
@@ -1128,11 +1143,11 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_message_control_readback_requires_evidence_for_target(self):
         other = tl.Dialog(tl.PeerUser(202), 20, 20, 0, 0, 0, 0, 0, tl.PeerNotifySettings(),
-                          draft=tl.DraftMessage("К встрече", DATE))
+                          draft=tl.DraftMessage("For the meeting", DATE))
         self.client.handler[fn.messages.GetPeerDialogsRequest] = lambda request: SimpleNamespace(dialogs=[other])
         self.client.handler[fn.messages.SaveDraftRequest] = lambda request: True
         self.client.send_read_acknowledge = AsyncMock(return_value=True)
-        draft = await self.invoke({"action": "save_draft", "chat_id": CHAT, "text": "К встрече"},
+        draft = await self.invoke({"action": "save_draft", "chat_id": CHAT, "text": "For the meeting"},
                                   item_id="draft")
         read = await self.invoke({"action": "mark_read", "chat_id": CHAT, "message_id": 12}, item_id="read")
         self.assertEqual((draft.state, read.state), ("unconfirmed", "unconfirmed"))
@@ -1154,7 +1169,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writes[0].reaction, [])
 
     async def test_scheduled_send_reconciles_known_delivery_after_read_failure(self):
-        self.client.queue[(CHAT, 40)] = message(CHAT, 40, "Напоминание", out=True)
+        self.client.queue[(CHAT, 40)] = message(CHAT, 40, "Reminder", out=True)
         queued, = (await self.observe("scheduled", chat_id=CHAT)).data["messages"]
         payload = {"action": "send_scheduled", "chat_id": CHAT, "message_id": 40,
                    "expected_sha256": queued["sha256"]}
@@ -1177,7 +1192,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.writes, [[40]])
 
     async def test_scheduled_send_keeps_acknowledgement_without_matching_delivery_id(self):
-        self.client.queue[(CHAT, 40)] = message(CHAT, 40, "Напоминание", out=True)
+        self.client.queue[(CHAT, 40)] = message(CHAT, 40, "Reminder", out=True)
         queued, = (await self.observe("scheduled", chat_id=CHAT)).data["messages"]
         payload = {"action": "send_scheduled", "chat_id": CHAT, "message_id": 40,
                    "expected_sha256": queued["sha256"]}
@@ -1199,10 +1214,10 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.writes, [[40]])
 
     async def test_stars_needs_same_amount_and_recipient_and_verifies_receipt(self):
-        media = tl.MessageMediaInvoice("Расписание", "Доступ на месяц", "XTR", 25, "")
-        self.client.messages[(CHAT, 67)] = message(CHAT, 67, "Счёт", media=media)
-        invoice = tl.Invoice("XTR", [tl.LabeledPrice("Доступ", 25)])
-        form = tl.payments.PaymentFormStars(9, 765, "Расписание", "Разовый доступ", invoice, [])
+        media = tl.MessageMediaInvoice("Schedule", "One month of access", "XTR", 25, "")
+        self.client.messages[(CHAT, 67)] = message(CHAT, 67, "Invoice", media=media)
+        invoice = tl.Invoice("XTR", [tl.LabeledPrice("Access", 25)])
+        form = tl.payments.PaymentFormStars(9, 765, "Schedule", "One-time access", invoice, [])
         self.client.handler[fn.payments.GetPaymentFormRequest] = lambda request: form
         quote = await self.observe("payment_quote", chat_id=CHAT, message_id=67)
         self.assertEqual((quote.data["stars"], quote.data["recipient_id"]), (25, 765))
@@ -1215,7 +1230,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
 
         self.client.handler[fn.payments.SendStarsFormRequest] = charge
         self.client.handler[fn.payments.GetPaymentReceiptRequest] = lambda request: (
-            tl.payments.PaymentReceiptStars(DATE, 765, "Расписание", "", invoice, "XTR", 25, "fixture", [])
+            tl.payments.PaymentReceiptStars(DATE, 765, "Schedule", "", invoice, "XTR", 25, "fixture", [])
         )
         for change in ({"stars": 24}, {"recipient_id": 766}):
             with self.subTest(change=change), self.assertRaises(OperationRejected):
@@ -1252,6 +1267,9 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         op = parse_operation('{"action":"history","chat_id":101}', write=False)
         phrase = f"Выполни Telegram {ACCOUNT} "
         self.assertTrue(command_matches(phrase + '{"action":"history","chat_id":101}', ACCOUNT, op))
+        english = f"Run Telegram {ACCOUNT} "
+        self.assertTrue(command_matches(english + '{"action":"history","chat_id":101}', ACCOUNT, op))
+        self.assertFalse(command_matches(english + '{"action":"history","chat_id":202}', ACCOUNT, op))
         self.assertFalse(command_matches(
             phrase + '{"action":"history","chat_id":202,"chat_id":101}', ACCOUNT, op,
         ))
@@ -1287,7 +1305,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         journal = OperationJournal(self.path)
         self.assertEqual(journal.claim("owner-request", "digest"), ("owner-request", "verified", 41))
         self.assertIsNone(journal.receipt("owner-request"))
-        journal.complete("owner-request", "verified", {"message_id": 41, "text": "Приватный текст"})
+        journal.complete("owner-request", "verified", {"message_id": 41, "text": "Private message"})
         self.assertEqual(journal.receipt("owner-request"), {"message_id": 41})
 
     def test_unrepresentable_notification_time_fails_validation(self):
@@ -1317,7 +1335,7 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
             patch("telegram_account_mcp.cli.T3CommandSource.from_private_file", return_value=self.source),
         ):
             self.assertEqual(main(), 0)
-            self.assertEqual(json.loads(output.getvalue())["data"]["text"], "Жду план.")
+            self.assertEqual(json.loads(output.getvalue())["data"]["text"], "I'm waiting for the plan.")
 
     def test_cli_checks_typed_authority_before_connect(self):
         with (

@@ -47,7 +47,8 @@ class StageOneTest(unittest.IsolatedAsyncioTestCase):
                     denied = await session.call_tool("telegram_read_chat", {"chat_id": 202})
                     self.assertTrue(denied.isError)
                     self.assertIn("chat_not_approved", denied.content[0].text)
-                    self.assertNotIn("смету", str(denied))
+                    self.assertEqual(fragment["messages"][-1]["text"], "Does 2:00 PM work for you?")
+                    self.assertNotIn("estimate", str(denied))
                     for response in (status, result, denied):
                         self.assertNotIn(marker, str(response))
                     print("STATUS", status.structuredContent)
@@ -56,7 +57,7 @@ class StageOneTest(unittest.IsolatedAsyncioTestCase):
             logs.seek(0)
             stderr = logs.read()
             self.assertNotIn(marker, stderr)
-            self.assertNotIn("Подойдёт", stderr)
+            self.assertNotIn("Does 2:00 PM work for you?", stderr)
 
     async def test_telethon_adapter_bounds_and_peer(self):
         class Client:
@@ -65,7 +66,7 @@ class StageOneTest(unittest.IsolatedAsyncioTestCase):
                 for chat, message_id in ((101, 13), (202, 12), (101, 12), (101, 11), (101, 10)):
                     yield SimpleNamespace(
                         id=message_id, chat_id=chat, date=datetime(2026, 1, 8, tzinfo=UTC),
-                        out=False, message="Короткое сообщение",
+                        out=False, message="A short message",
                     )
 
         client = Client()

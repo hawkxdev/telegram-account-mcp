@@ -7,6 +7,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, f
 
 from .contract import ChatID, MAX_MESSAGE_ID, MAX_MESSAGES
 
+OWNER_COMMAND_PREFIXES = ("Run Telegram ", "Выполни Telegram ")
 MessageID = Annotated[int, Field(strict=True, ge=1, le=MAX_MESSAGE_ID)]
 PageSize = Annotated[int, Field(strict=True, ge=1, le=MAX_MESSAGES)]
 Text = Annotated[str, Field(strict=True, min_length=1, max_length=4096)]
@@ -325,8 +326,11 @@ def _unique_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def command_matches(text: str, account_id: int, operation: Operation) -> bool:
-    prefix = f"Выполни Telegram {account_id} "
-    if not text.startswith(prefix):
+    for command in OWNER_COMMAND_PREFIXES:
+        prefix = f"{command}{account_id} "
+        if text.startswith(prefix):
+            break
+    else:
         return False
     try:
         raw = json.loads(text[len(prefix):], object_pairs_hook=_unique_members)

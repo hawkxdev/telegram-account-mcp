@@ -12,32 +12,34 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextContent
 
-from .account_contract import ReadBatch, parse_operation
+from .account_contract import OWNER_COMMAND_PREFIXES, ReadBatch, parse_operation
 
 MAX_COMMAND_CHARS = 20000
-_AUTONOMOUS_BATCH_CONFIRMATION = "подтверждаю дальше делай сам"
+_AUTONOMOUS_BATCH_CONFIRMATIONS = {"подтверждаю дальше делай сам", "i confirm continue independently"}
 _BATCH_CONFIRMATIONS = {
     "да", "подтверждаю", "подтверждаю эту команду", "да подтверждаю",
     "выполняй", "да выполняй", "подтверждаю выполняй",
-    _AUTONOMOUS_BATCH_CONFIRMATION,
+    "proceed", "i confirm", *_AUTONOMOUS_BATCH_CONFIRMATIONS,
 }
 _OUTBOUND_ACTIONS = {"send", "forward", "send_scheduled", "reschedule", "create_poll"}
-_OUTBOUND_CONFIRMATIONS = {"отправляй", "да отправляй", "подтверждаю отправляй"}
-_PAYMENT_CONFIRMATIONS = {"оплачивай", "да оплачивай", "подтверждаю оплату"}
+_OUTBOUND_CONFIRMATIONS = {"отправляй", "да отправляй", "подтверждаю отправляй", "send it"}
+_PAYMENT_CONFIRMATIONS = {"оплачивай", "да оплачивай", "подтверждаю оплату", "i confirm the payment"}
 _MARKDOWN_FENCE = re.compile(r"(?m)^[ \t]*(?:`{3,}|~{3,})")
 _CONFIRMING_SENTENCE = re.compile(
     r"(?:^|[.!]\s+)я\s+(?:тебе\s+)?(?:ее|эту команду)\s+подтверждаю(?:[,.!]|$)"
 )
 _BATCH_REMINDER = re.compile(r"^Пришли (?:сюда )?подготовленную команду `read_batch`(?:[ .!]|$)")
 _BATCH_CONTINUATION = re.compile(
-    r"Продолжи подтверждённое чтение Telegram с позиции ([0-9]) по поручению ([A-Za-z0-9:%._/-]{1,200})\."
+    r"(?:Продолжи подтверждённое чтение Telegram с позиции|Continue the approved Telegram read at index) "
+    r"([0-9]) (?:по поручению|for instruction) ([A-Za-z0-9:%._/-]{1,200})\."
 )
-_OWNER_RELAY = re.compile(r"Исполни поручение Telegram ([A-Za-z0-9:%._/-]{1,200})\.")
+_OWNER_RELAY = re.compile(r"(?:Исполни поручение Telegram|Carry out Telegram instruction) ([A-Za-z0-9:%._/-]{1,200})\.")
 _RESUME_COUNTS = ("одну", "две", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять")
 _OWNER_RESUME = re.compile(
     r"(?:перезапустил[а]?\. )?продолжай с (журнала звонков|[a-z_]+), "
     rf"первые ([1-9]|{'|'.join(_RESUME_COUNTS)}) не повторяй\.?"
 )
+_OWNER_RESUME_EN = re.compile(r"(?:restarted\. )?continue with ([a-z_]+), skip the first ([1-9]) reads?\.?")
 _CONFLICT = re.compile(
     r"[?«»\"`]|\b(?:нет|стоп|отмени\w*|запрещ\w*|подожди\w*|вместо|кроме|но|если"
     r"|не\s+(?:надо|подтвержда\w*|выполня\w*|запуска\w*|соглас\w*))\b"
@@ -219,7 +221,8 @@ class T3CommandSource:
         return items if len({item["position"] for item in items}) == len(items) else None
 
     async def _resumed_batch(self, item: dict, text: str, active_run: str, start_at: int) -> str | None:
-        resume = _OWNER_RESUME.fullmatch(" ".join(text.casefold().split()))
+        normalized = " ".join(text.casefold().split())
+        resume = _OWNER_RESUME.fullmatch(normalized) or _OWNER_RESUME_EN.fullmatch(normalized)
         if resume is None or item.get("visibility") != "local":
             return None
         target, count = resume.groups()
@@ -281,7 +284,7 @@ class T3CommandSource:
             return None
         if batch_start_at == 0:
             owner_text = self._command_text(owner)
-            if owner_text is None or self._confirmation_key(owner_text) != _AUTONOMOUS_BATCH_CONFIRMATION:
+            if owner_text is None or self._confirmation_key(owner_text) not in _AUTONOMOUS_BATCH_CONFIRMATIONS:
                 return None
         return owner
 
@@ -323,7 +326,7 @@ class T3CommandSource:
                 or not isinstance(text, str)
             ):
                 return None
-            lines = [line for line in text.splitlines() if line.startswith("Выполни Telegram ")]
+            lines = [line for line in text.splitlines() if line.startswith(OWNER_COMMAND_PREFIXES)]
             if lines:
                 if len(lines) != 1:
                     return None

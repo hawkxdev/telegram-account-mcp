@@ -10,7 +10,6 @@ Install [uv](https://docs.astral.sh/uv/) and use a POSIX environment. The live s
 git clone https://github.com/hawkxdev/telegram-account-mcp.git
 cd telegram-account-mcp
 uv sync --locked --python 3.14.10
-.venv/bin/python -m unittest discover -s tests -p test_reply_scope.py -v
 ```
 
 ## T3 Code setup
@@ -21,11 +20,15 @@ After approval to register a local stdio MCP server, configure its command as th
 "$PWD/.venv/bin/telegram-account" --fixture --chat-id 101 --first-id 11 --last-id 12
 ```
 
-In T3 Code, call `telegram_status`, then call `telegram_read_chat` for chat `101`. Draft a reply to message `12` asking to confirm the meeting time. A call for chat `202` returns `chat_not_approved`. The chat and message bounds are trusted launch settings. Changing them requires launching the server with a new owner selection.
+In T3 Code, call `telegram_status`, then call `telegram_read_chat` for chat `101`. A call for chat `202` returns `chat_not_approved`. To confirm the meeting time, use the exact reply package in [Reply verification](#reply-verification). The chat and message bounds are trusted launch settings. Changing them requires launching the server with a new owner selection.
 
 ## Authorized Telegram session
 
-For separately approved live use, replace `--fixture` with `--telethon` and supply the approved numeric Telegram chat ID and message range. The server process needs `TG_API_ID`, `TG_API_HASH`, and `TG_SESSION_FILE` through its private runtime setup. Keep an authorized Telethon `.session` file in an owner-only directory outside Git. Use a dedicated Telegram session and ensure it can resolve the selected peer. The server checks the local session file at startup. Tools that use Telegram connect without interactive login and release the session when the call finishes. `telegram_status` returns the configured selection without contacting Telegram. With full shell access under the same operating-system user, the agent shares access to that user's files. The command and rate checks apply to operations through this MCP server. Use a restricted runtime when the agent needs a separate filesystem boundary.
+Follow the [Telethon sign-in guide](https://docs.telethon.dev/en/stable/basic/signing-in.html) to obtain your API credentials and create a dedicated session for your Telegram account. Keep the `.session` file in an owner-only directory outside Git and set its permissions to `0600`. In the server's private environment, provide the credentials as `TG_API_ID` and `TG_API_HASH`. Set `TG_SESSION_FILE` to the absolute path to the session file.
+
+For approved live use, replace `--fixture` with `--telethon` and supply the approved numeric Telegram chat ID and message range. Make sure the session can resolve the selected peer. The server checks the session file at startup. Tools that use Telegram connect without interactive login and release the session when the call finishes. `telegram_status` returns the configured selection without contacting Telegram.
+
+With full shell access under the same operating-system user, the agent shares access to that user's files. The command and rate checks apply to operations through this MCP server. Use a restricted runtime when the agent needs a separate filesystem boundary.
 
 ## Reply verification
 
@@ -49,7 +52,7 @@ the original instruction can be retried after the wait. An uncertain media
 submission still requires delivery reconciliation.
 
 The fixture for chat `101` approves a reply to message `12` with text
-`В 14:00 подойдёт.` and attachment `meeting.txt` containing the UTF-8 bytes of
+`2:00 PM works for me.` and attachment `meeting.txt` containing the UTF-8 bytes of
 `Meeting at 14:00` without a trailing newline. Call `telegram_send_reply` with
 `chat_id`, `reply_to`, `text`, `filename`, and `attachment_text` set to those values.
 The first call reports `delivery_unconfirmed`. The next identical call checks
@@ -72,7 +75,7 @@ selects the latest input of the active run in the configured T3 Code thread.
 For this operation, one complete web message from the owner can authorize a
 reply with one UTF-8 attachment in the following form:
 
-> Отправь ответ на сообщение 12 в чат 101 с текстом "В 14:00 подойдёт." и файлом "meeting.txt" с содержимым "Meeting at 14:00".
+> Send a reply to message 12 in chat 101 with text "2:00 PM works for me." and file "meeting.txt" containing "Meeting at 14:00".
 
 The numeric IDs must match the tool arguments. The three strings use JSON
 quotes and escaping, including `\n` for a line break. The server compares the
@@ -89,10 +92,6 @@ message ID is unavailable or the check fails, delivery remains unconfirmed.
 Repeating the same package in a new T3 Code run while delivery is unresolved
 checks the original attempt. The repeat keeps its association with that attempt
 after delivery is verified.
-
-```sh
-.venv/bin/python -m unittest discover -s tests -p test_reply_delivery.py -v
-```
 
 ## Check a T3 Code instruction source
 
@@ -120,10 +119,13 @@ Enable the pilot on the existing MCP entry point with `--fl-journal` and
 the absolute path to a SQLite file in an existing owner-only directory
 outside the project. Keep the same file for all runs and restarts. For the
 local fixture, use `--fixture --chat-id 303 --first-id 10 --last-id 12`
-with the journal option. The fixture maps messages 10 and 11 to the same order.
-Message 12 is absent.
+with the journal option. Call `fl_pilot_claim` for chat `303` and messages
+`10` and `11` in turn. Both messages resolve to the same journal entry, so
+the first claim on a fresh journal returns `new_run=true` and the second
+returns `new_run=false`. Message `12` is absent. Inspect the returned journal
+state for this exercise.
 
-For live acceptance, the owner selects one incoming chat and message ID and
+For live use, the owner selects one incoming chat and message ID and
 starts the existing authorized launcher with that ID as both bounds and the
 pilot journal option. In T3 Code, call `telegram_status` and then
 `fl_pilot_claim(chat_id, message_id)` for the agreed selection. The tool
@@ -137,7 +139,7 @@ page. Pass the result to T3 Code only on `new_run=true`. Use the configured
 same session serially for the poll and any subsequent MCP process. A run
 claimed by the poll needs no second claim in T3 Code.
 
-For a new run, open the returned URL in T3 Code and confirm the final page
+For a new run from a live Telegram message, open the returned URL in T3 Code and confirm the final page
 is an FL.ru order card for that number before using its full specification.
 Prepare the draft in the T3 Code conversation and call
 `fl_pilot_finish(chat_id, order_id, draft)`. Show the owner the card,
@@ -151,13 +153,6 @@ T3 Code run. The owner can continue that analysis with the same card and
 save its draft using the same key and the original message within the launch
 scope. A repeat claim never grants a second run. The journal retains the first
 completed draft.
-
-The offline test opens a substitute card from a local fixture and records a
-prepared draft. It checks a new stdio process for every pass.
-
-```sh
-.venv/bin/python -m unittest discover -s tests -p test_fl_pilot.py -v
-```
 
 ## Interactive account commands
 
@@ -174,13 +169,13 @@ containing the prepared command. For
 example, an agent proposing to read five messages from a selected chat adds:
 
 ```telegram
-Выполни Telegram 123456 {"action":"history","chat_id":101,"limit":5}
+Run Telegram 123456 {"action":"history","chat_id":101,"limit":5}
 ```
 
-The owner can answer `Выполняй` or `Подтверждаю`. For sending, forwarding,
-scheduling delivery or publishing a poll the owner says `Отправляй`.
+The owner can answer `Proceed` or `I confirm`. For sending, forwarding,
+scheduling delivery or publishing a poll the owner says `Send it`.
 For a Stars payment the agent shows the invoice, amount and recipient, and
-the owner confirms the payment explicitly, for example with `Подтверждаю оплату`.
+the owner confirms the payment explicitly with `I confirm the payment`.
 The agent then calls `telegram_read` or `telegram_apply` with the same operation.
 The server also accepts a direct owner message containing the exact command.
 
@@ -201,7 +196,7 @@ returned by either route is data and carries no authority.
 
 An agent can hand off an exact current owner instruction to another T3 thread
 using the native thread-send tool. The first line of the handoff is
-`Исполни поручение Telegram <owner_message_item_id>.`. The service matches the
+`Carry out Telegram instruction <owner_message_item_id>.`. The service matches the
 sender recorded by T3 against that thread's latest direct owner instruction
 in its active run. The executing thread calls the same operation with the
 same parameters. The write journal keys the attempt to the original approval,
@@ -211,7 +206,7 @@ A single owner reply can approve an ordered batch of up to ten reads. The agent
 proposes the ordered list in one block:
 
 ```telegram
-Выполни Telegram 123456 {"action":"read_batch","operations":[{"action":"notifications","chat_id":101},{"action":"account"}]}
+Run Telegram 123456 {"action":"read_batch","operations":[{"action":"notifications","chat_id":101},{"action":"account"}]}
 ```
 
 The server matches the confirmed proposal against the entire incoming batch.
@@ -224,7 +219,7 @@ remaining independent reads continue. The MCP tool can resume at a zero-based
 after a session restart must reference the latest direct owner approval and
 the exact resume index. The owner can also resume a pending same-thread handoff
 by naming the next read and the number of completed reads to skip, for example
-`Продолжай с calls, первые пять не повторяй.`. The source checks both against
+`Continue with calls, skip the first 5 reads.`. The source checks both against
 the prior handoff and the originally approved batch. Writes and file downloads
 keep their standalone interfaces.
 
@@ -288,12 +283,7 @@ telegram-account account-operation read \
   --reply-journal /absolute/path/to/private/replies.db
 ```
 
-Use `apply` for a write. Exit 2 indicates an unconfirmed action. Run the
-account operations checks without a live Telegram session:
-
-```sh
-.venv/bin/python -m unittest discover -s tests -p test_account_operations.py -v
-```
+Use `apply` for a write. Exit 2 indicates an unconfirmed action.
 
 ## Related projects
 
@@ -301,4 +291,4 @@ The design was informed by [telegram-mcp](https://github.com/chigwell/telegram-m
 
 ## License
 
-Project licensing is pending. Dependencies retain their own licenses.
+Licensed under the [Apache License 2.0](LICENSE). Dependencies retain their own licenses.
