@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 from mcp.shared.memory import create_connected_server_and_client_session
 from telethon import errors as telegram_errors, functions as fn, types as tl, utils
 from telethon.sessions import MemorySession
+from telethon.tl.types import InlineButtonTypeUrl, KeyboardInlineButton, KeyboardInlineButtonRow
 
 from telegram_account_mcp.account_backend import OperationRejected
 from telegram_account_mcp.account_contract import (
@@ -973,11 +974,23 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.client.writes), 3)
 
     async def test_event_cursor_resumes_without_repeating_the_previous_page(self):
-        first = await self.observe("events", chat_id=CHAT, after_id=0, limit=1)
-        self.assertTrue(first.data["has_more"])
-        second = await self.observe("events", chat_id=CHAT, after_id=first.data["next_after_id"], limit=1)
-        self.assertFalse(second.data["has_more"])
-        self.assertEqual([first.data["next_after_id"], second.data["next_after_id"]], [11, 12])
+        async with create_connected_server_and_client_session(self.server()) as session:
+            for after_id, next_after_id, has_more, message_ids in (
+                (0, 11, True, [11]), (11, 12, False, [12]), (12, 12, False, []),
+            ):
+                operation = {"action": "events", "chat_id": CHAT, "after_id": after_id, "limit": 1}
+                self.source.approve(operation)
+                result = await session.call_tool("telegram_read", {"operation": operation})
+                self.assertFalse(result.isError, result.content)
+                page = result.structuredContent["data"]
+                self.assertEqual((page["account_id"], page["chat_id"]), (ACCOUNT, CHAT))
+                self.assertEqual([event["id"] for event in page["events"]], message_ids)
+                self.assertEqual((page["next_after_id"], page["has_more"]), (next_after_id, has_more))
+
+            self.client.account_id = ACCOUNT + 1
+            result = await session.call_tool("telegram_read", {"operation": operation})
+            self.assertTrue(result.isError)
+            self.assertIn("trusted_owner_approval_unavailable", result.content[0].text)
 
     async def test_scheduled_forward_returns_the_queue_fingerprint(self):
         original = await self.observe("message", chat_id=CHAT, message_id=11)
@@ -995,16 +1008,36 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
         self.client.messages[(CHAT, 13)] = tl.MessageService(
             13, tl.PeerUser(CHAT), date=DATE, action=tl.MessageActionPinMessage(),
         )
-        self.client.messages[(CHAT, 14)] = message(CHAT, 14, "The next message.")
+        notice = message(
+            CHAT, 14, "Delivery details", from_id=tl.PeerUser(305),
+            entities=[tl.MessageEntityTextUrl(0, 16, "https://example.com/details")],
+            reply_markup=tl.ReplyInlineMarkup([
+                KeyboardInlineButtonRow([
+                    KeyboardInlineButton("Open", InlineButtonTypeUrl("https://example.com/open")),
+                ]),
+            ]),
+        )
+        self.client.messages[(CHAT, 14)] = notice
 
         first = await self.observe("events", chat_id=CHAT, after_id=12, limit=1)
         self.assertEqual(first.data["next_after_id"], 13)
         self.assertTrue(first.data["has_more"])
-        self.assertEqual(first.data["events"][0]["text"], "")
+        service, = first.data["events"]
+        self.assertEqual((service["kind"], service["text"], service["links"]), ("service", "", []))
 
         second = await self.observe("events", chat_id=CHAT, after_id=13, limit=1)
-        self.assertEqual([item["id"] for item in second.data["events"]], [14])
+        event, = second.data["events"]
+        self.assertEqual((event["id"], event["sender_id"], event["kind"], event["outgoing"]), (14, 305, "message", False))
+        self.assertEqual(event["text"], "Delivery details")
+        self.assertEqual(event["links"], ["https://example.com/details", "https://example.com/open"])
         self.assertFalse(second.data["has_more"])
+
+        batch = await self.observe("read_batch", operations=[
+            {"action": "events", "chat_id": CHAT, "after_id": 12, "limit": 2},
+        ])
+        page = batch.data["results"][0]["data"]
+        self.assertEqual((page["account_id"], page["chat_id"]), (ACCOUNT, CHAT))
+        self.assertEqual(page["events"], [service, event])
 
         history = await self.observe("history", chat_id=CHAT, limit=2)
         self.assertEqual([item["id"] for item in history.data["messages"]], [14, 13])

@@ -30,6 +30,16 @@ FIXTURE = {
 }
 
 
+def message_links(item) -> tuple[str, ...]:
+    links = [entity.url for entity in (getattr(item, "entities", None) or ())
+             if isinstance(entity, MessageEntityTextUrl)]
+    markup = getattr(item, "reply_markup", None)
+    if isinstance(markup, ReplyInlineMarkup):
+        links.extend(button.type.url for row in markup.rows for button in row.buttons
+                     if isinstance(button.type, InlineButtonTypeUrl))
+    return tuple(links)
+
+
 @dataclass(frozen=True)
 class Reply:
     chat_id: int
@@ -232,18 +242,8 @@ class TelethonReader:
                 min_id=scope.first_id - 1, max_id=scope.last_id + 1,
             ):
                 if item.chat_id == scope.chat_id and scope.first_id <= item.id <= scope.last_id:
-                    links = [
-                        entity.url for entity in (getattr(item, "entities", None) or ())
-                        if isinstance(entity, MessageEntityTextUrl)
-                    ]
-                    markup = getattr(item, "reply_markup", None)
-                    if isinstance(markup, ReplyInlineMarkup):
-                        links.extend(
-                            button.type.url for row in markup.rows for button in row.buttons
-                            if isinstance(button.type, InlineButtonTypeUrl)
-                        )
                     messages.append(Message(id=item.id, date=item.date, outgoing=bool(item.out),
-                                            text=(item.message or "")[:4096], links=tuple(links)))
+                                            text=(item.message or "")[:4096], links=message_links(item)))
         return sorted(messages, key=lambda message: message.id)
 
 
