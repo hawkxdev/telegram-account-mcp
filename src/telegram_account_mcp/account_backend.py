@@ -19,6 +19,7 @@ from .account_contract import (
     SaveAttachment, ScheduledChange, Send, Session, SingleReadOperation, Story, WriteOperation,
 )
 from .contract import MAX_MESSAGES
+from .read_intent import ReadIntent, ReadTargetUnverified
 from .telegram_limits import GuardedTelegramClient, media_submitted
 
 _PRIVACY_NAMES = {
@@ -35,6 +36,10 @@ _PRIVACY_RULES = {
 
 class OperationRejected(Exception):
     """The preconditions failed before the effect was submitted."""
+
+
+class DialogNotFound(OperationRejected):
+    """The resolved peer has no observed dialog in the authenticated account."""
 
 
 def _fingerprint(*fields: object) -> str:
@@ -237,7 +242,9 @@ class AccountBackend:
                 os.unlink(staged, dir_fd=directory)
         return sha256(data).hexdigest()
 
-    async def read(self, op: SingleReadOperation) -> OperationResult:
+    async def read(
+        self, op: SingleReadOperation, *, intent: ReadIntent | None = None, account_id: int = 0,
+    ) -> OperationResult:
         if isinstance(op, AccountInfo):
             data = await self._account(op)
         elif isinstance(op, Dialogs):
@@ -246,9 +253,20 @@ class AccountBackend:
                 async for dialog in self.client.iter_dialogs(limit=op.limit, folder=op.folder)
             ]}
         elif isinstance(op, ResolveChat):
-            data = _entity_info(await self.client.get_entity(f"@{op.username}"))
+            entity = await self.client.get_entity(f"@{op.username}")
+            data = _entity_info(entity)
+            if intent is not None:
+                self._check_read_target(intent, data, account_id)
+                dialog = await self._matching_dialog(utils.get_input_peer(entity), data["id"])
+                if dialog is None or dialog.top_message <= 0:
+                    raise DialogNotFound
+                data["in_dialogs"] = True
+                data["telegram_link"] = f"https://t.me/{op.username}"
         elif isinstance(op, MiniApp):
-            return await self._mini_app(op)
+            bot = await self.client.get_entity(await self.peer(op.bot_id))
+            if intent is not None:
+                self._check_read_target(intent, _entity_info(bot), account_id)
+            return await self._mini_app(op, bot)
         elif isinstance(op, Calls):
             response = await self.client(fn.messages.SearchRequest(
                 peer=tl.InputPeerEmpty(), q="", filter=tl.InputMessagesFilterPhoneCalls(),
@@ -262,8 +280,23 @@ class AccountBackend:
                 if isinstance(getattr(item, "action", None), tl.MessageActionPhoneCall)
             ]}
         else:
-            data = await self._read_chat(op, await self.peer(op.chat_id))
+            peer = await self.peer(op.chat_id)
+            if intent is not None:
+                data = _entity_info(await self.client.get_entity(peer))
+                if data["id"] != op.chat_id:
+                    raise PermissionError
+                self._check_read_target(intent, data, account_id)
+                if op.action == "chat":
+                    return OperationResult(action=op.action, state="observed", data=data)
+            data = await self._read_chat(op, peer)
         return OperationResult(action=op.action, state="observed", data=data)
+
+    @staticmethod
+    def _check_read_target(intent: ReadIntent, data: dict, account_id: int) -> None:
+        if not intent.identifies(
+            entity_id=data["id"], account_id=account_id, username=data["username"], name=data["name"],
+        ):
+            raise ReadTargetUnverified
 
     async def _account(self, op: AccountInfo) -> dict:
         match op.action:
@@ -863,10 +896,13 @@ class AccountBackend:
         return _checked(op.action, settings.mute_until == op.mute_until, chat_id=op.chat_id,
                         mute_until=_iso(settings.mute_until))
 
-    async def _verify_dialog_change(self, op: Draft | MarkRead, peer) -> OperationResult:
+    async def _matching_dialog(self, peer, chat_id: int):
         result = await self.client(fn.messages.GetPeerDialogsRequest([tl.InputDialogPeer(peer)]))
-        dialog = next((item for item in result.dialogs
-                       if isinstance(item, tl.Dialog) and utils.get_peer_id(item.peer) == op.chat_id), None)
+        return next((item for item in result.dialogs
+                     if isinstance(item, tl.Dialog) and utils.get_peer_id(item.peer) == chat_id), None)
+
+    async def _verify_dialog_change(self, op: Draft | MarkRead, peer) -> OperationResult:
+        dialog = await self._matching_dialog(peer, op.chat_id)
         if isinstance(op, MarkRead):
             seen = dialog.read_inbox_max_id if dialog is not None else None
             return _checked(op.action, seen is not None and seen >= op.message_id,
@@ -925,8 +961,7 @@ class AccountBackend:
         )
         return _checked(op.action, verified, message_id=message_id)
 
-    async def _mini_app(self, op: MiniApp) -> OperationResult:
-        bot = await self.client.get_entity(await self.peer(op.bot_id))
+    async def _mini_app(self, op: MiniApp, bot) -> OperationResult:
         if not bot.bot or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", bot.username or ""):
             raise OperationRejected
         response = await self.client(fn.messages.GetBotAppRequest(

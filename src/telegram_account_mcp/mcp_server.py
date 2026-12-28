@@ -12,16 +12,17 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .account_backend import OperationRejected
+from .account_backend import DialogNotFound, OperationRejected
 from .account_contract import OperationResult, ReadOperation, WriteOperation
 from .account_operations import AccountOperations, OperationJournal
 from .contract import ChatID, Fragment, Message, MessageDelivery, Status
 from .fl_pilot import PilotJournal, PilotResult
+from .read_intent import ReadTargetUnverified
 from .service import (
     AuthorizedReply, Reply, ReplyJournal, SyntheticTelegram, TelethonReader, authorized_reader,
     private_session_path,
 )
-from .t3_source import SourceUnavailable, T3CommandSource
+from .t3_source import OwnerCommand, SourceUnavailable, T3CommandSource
 from .telegram_limits import TelegramConnectionUnavailable, TelegramRateLimited
 
 
@@ -126,13 +127,17 @@ def build_server(
             operation: ReadOperation,
             start_at: Annotated[int, Field(strict=True, ge=0, le=9)] = 0,
         ) -> OperationResult:
-            """Run one read or resume a paced read-only batch from a confirmed proposal."""
+            """Run a read requested by the owner or resume an exact approved batch."""
             try:
-                await operations.check_owner_command(operation, start_at=start_at)
+                checked = await operations.check_owner_read(operation, start_at=start_at)
                 async with reader_for_call() as reader:
-                    return await operations.read(operation, reader.client, start_at=start_at)
+                    return await operations.read(operation, reader.client, start_at=start_at, prechecked=checked)
+            except ReadTargetUnverified:
+                raise ToolError("dialog_reference_unverified") from None
             except PermissionError:
                 raise ToolError("trusted_owner_approval_unavailable") from None
+            except DialogNotFound:
+                raise ToolError("dialog_not_found_in_account") from None
             except OperationRejected:
                 raise ToolError("operation_precondition_failed") from None
             except (TelegramRateLimited, TelegramConnectionUnavailable) as exc:
@@ -223,6 +228,7 @@ def build_launch_server(
     account_id: int | None = None, journal_path: Path | None = None,
     fl_journal_path: Path | None = None,
     global_catalog: bool = False,
+    image_title: Callable[[OwnerCommand, str], Awaitable[str | None]] | None = None,
 ) -> FastMCP:
     pilot = PilotJournal(private_journal(fl_journal_path)) if fl_journal_path else None
     if fixture:
@@ -266,7 +272,10 @@ def build_launch_server(
 
     return build_server(
         scope, None, owner_instruction=owner_instruction, journal=ReplyJournal(journal_file), pilot=pilot,
-        operations=AccountOperations(source, account_id, OperationJournal(journal_file)),
+        operations=AccountOperations(
+            source, account_id, OperationJournal(journal_file),
+            delegate_reads=global_catalog, image_title=image_title,
+        ),
         global_catalog=global_catalog, selected_fragment=selected_fragment,
     )
 
@@ -276,11 +285,12 @@ def run(
     account_id: int | None = None, journal_path: Path | None = None,
     fl_journal_path: Path | None = None,
     global_catalog: bool = False,
+    image_title: Callable[[OwnerCommand, str], Awaitable[str | None]] | None = None,
 ) -> None:
     if not fixture:
         private_session_path()
     server = build_launch_server(
         scope, fixture, t3_config=t3_config, account_id=account_id, journal_path=journal_path,
-        fl_journal_path=fl_journal_path, global_catalog=global_catalog,
+        fl_journal_path=fl_journal_path, global_catalog=global_catalog, image_title=image_title,
     )
     server.run(transport="stdio")

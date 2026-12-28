@@ -162,14 +162,20 @@ These tools use the same Telegram session and request pacing as the selected
 chat tools. Each takes one typed `operation` object. The current MCP schema
 lists its actions and required fields.
 
-The owner describes the task in ordinary language. The agent resolves the
-target, describes the exact operation and its effect in the same T3 Code
-thread, and ends the proposal with its only fenced block, a `telegram` block
-containing the prepared command. For
-example, an agent proposing to read five messages from a selected chat adds:
+The owner describes the task in ordinary language. In a managed T3 Code
+thread, the agent builds and submits a typed read when the owner's request
+and its scope are clear. The service checks the latest direct request and
+matches the requested read and target. A phrase like “find that chat” can
+refer to the nearest unambiguous target named by the owner earlier in the
+same thread. A delegated `resolve_chat` returns a link only after checking
+that the resolved peer has an existing dialog in the connected account.
+
+For actions, the agent describes the exact operation and its effect in the
+same T3 Code thread, and ends the proposal with its only fenced block, a
+`telegram` block containing the prepared command. The example below pins a message.
 
 ```telegram
-Run Telegram 123456 {"action":"history","chat_id":101,"limit":5}
+Run Telegram 123456 {"action":"pin","chat_id":101,"message_id":12,"both_sides":false}
 ```
 
 The owner can answer `Proceed` or `I confirm`. For sending, forwarding,
@@ -202,8 +208,9 @@ in its active run. The executing thread calls the same operation with the
 same parameters. The write journal keys the attempt to the original approval,
 so moving execution to another thread does not create a second write.
 
-A single owner reply can approve an ordered batch of up to ten reads. The agent
-proposes the ordered list in one block:
+A direct request can cover an ordered batch of up to ten reads. The agent
+submits that batch in one call. When using the exact command route, put the
+ordered list in one block:
 
 ```telegram
 Run Telegram 123456 {"action":"read_batch","operations":[{"action":"notifications","chat_id":101},{"action":"account"}]}

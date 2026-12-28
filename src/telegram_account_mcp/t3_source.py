@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,6 +57,8 @@ class OwnerCommand:
     thread_id: str
     item_id: str
     text: str = field(repr=False)
+    direct_run_id: str | None = None
+    position: int | None = None
 
 
 @dataclass(frozen=True)
@@ -123,17 +126,18 @@ class T3CommandSource:
 
     async def read_current_approval(
         self, *, allow_batch_confirmation: bool = False, allow_operation_confirmation: bool = False,
-        batch_start_at: int = 0,
+        batch_start_at: int = 0, include_direct_run: bool = False,
     ) -> OwnerCommand | None:
         return await self._read_owner_approval(
             allow_batch_confirmation=allow_batch_confirmation, batch_start_at=batch_start_at,
             allow_operation_confirmation=allow_operation_confirmation,
             follow_relay=self.project_id is None,
+            include_direct_run=include_direct_run,
         )
 
     async def _read_owner_approval(
         self, *, allow_batch_confirmation: bool, allow_operation_confirmation: bool,
-        batch_start_at: int, follow_relay: bool,
+        batch_start_at: int, follow_relay: bool, include_direct_run: bool = False,
     ) -> OwnerCommand | None:
         # Without a cursor, t3_thread_read returns the newest page. Older pages
         # cannot contain a later input than one already found on this page.
@@ -155,6 +159,10 @@ class T3CommandSource:
         ):
             return None
         text = self._command_text(item)
+        direct_text = text if (
+            include_direct_run and self.project_id is None
+            and item.get("visibility") == "local" and item.get("senderThreadId") is None
+        ) else None
         if text is None and allow_batch_confirmation:
             owner = self._continuation_owner(item, inputs, batch_start_at)
             if owner is not None:
@@ -182,7 +190,49 @@ class T3CommandSource:
             proposal = self._preceding_proposal(items, item["position"], batch=False, approval=text)
             if proposal is not None:
                 text = proposal
-        return OwnerCommand(payload["thread"]["projectId"], self.thread_id, item_id, text)
+        direct_run = active_run if direct_text == text else None
+        return OwnerCommand(
+            payload["thread"]["projectId"], self.thread_id, item_id, text, direct_run,
+            item["position"] if direct_run else None,
+        )
+
+    async def previous_owner_requests(self, current: OwnerCommand) -> AsyncIterator[OwnerCommand]:
+        if self.project_id is not None or current.direct_run_id is None or current.position is None:
+            return
+        before = current.position
+        for _ in range(4):
+            payload = await self._read(limit=20, view="messages", beforePosition=before)
+            if (
+                not self._matches_thread(payload)
+                or payload["thread"]["projectId"] != current.project_id
+                or payload["thread"].get("activeRunId") != current.direct_run_id
+            ):
+                raise SourceUnavailable
+            items = self._message_items(payload)
+            if items is None or any(item["position"] >= before for item in items):
+                raise SourceUnavailable
+            if not items:
+                return
+            for item in sorted(items, key=lambda entry: entry["position"], reverse=True):
+                if (
+                    item["type"] != "user_message" or item.get("createdBy") != "user"
+                    or item.get("creationSource") not in ("web", "mobile")
+                    or item.get("sourceThreadId") != self.thread_id or item.get("visibility") != "local"
+                ):
+                    continue
+                text = self._command_text(item)
+                item_id = item.get("itemId")
+                run_id = item.get("runId")
+                if (
+                    text is None or not isinstance(item_id, str) or not item_id
+                    or not isinstance(run_id, str) or not run_id
+                    or item.get("status") != "completed" or item.get("senderThreadId") is not None
+                ):
+                    raise SourceUnavailable
+                yield OwnerCommand(current.project_id, self.thread_id, item_id, text, run_id, item["position"])
+            before = min(item["position"] for item in items)
+            if payload.get("hasMore") is False or ("hasMore" not in payload and len(items) < 20):
+                return
 
     async def _relayed_approval(
         self, item: dict, *, allow_batch_confirmation: bool, allow_operation_confirmation: bool,

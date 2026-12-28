@@ -215,6 +215,200 @@ class AccountOperationTests(unittest.IsolatedAsyncioTestCase):
     async def observe(self, action, **fields):
         return await self.invoke({"action": action, **fields}, write=False)
 
+    async def test_public_global_launcher_resolves_previous_text_target(self):
+        configured = T3CommandSource("http://127.0.0.1:4200/mcp", "test", "configured", "project")
+        thread = {"threadId": "thread", "projectId": "project", "activeRunId": "active"}
+        owner = {
+            "itemId": "explicit", "sourceThreadId": "thread", "runId": "active", "position": 1,
+            "type": "user_message", "createdBy": "user", "creationSource": "web",
+            "visibility": "local", "textTruncated": False, "status": "completed",
+            "text": "Найди чат @project_alerts",
+        }
+        self.client.get_entity = AsyncMock(
+            return_value=tl.User(CHAT, access_hash=1, bot=True, first_name="Project Alerts", username="project_alerts"),
+        )
+        dialog = tl.Dialog(tl.PeerUser(CHAT), 11, 11, 0, 0, 0, 0, 0, tl.PeerNotifySettings())
+        self.client.handler[fn.messages.GetPeerDialogsRequest] = lambda _: SimpleNamespace(dialogs=[dialog])
+
+        @asynccontextmanager
+        async def reader():
+            yield TelethonReader(self.client)
+
+        with (
+            patch.dict("os.environ", {"T3CODE_THREAD_ID": "thread"}),
+            patch.object(T3CommandSource, "from_private_file", return_value=configured),
+            patch.object(T3CommandSource, "_read", new_callable=AsyncMock) as read,
+            patch("telegram_account_mcp.mcp_server.authorized_reader", new=reader),
+        ):
+            server = build_launch_server(
+                Status(chat_id=CHAT, first_id=11, last_id=12), False,
+                t3_config=Path("unused.json"), account_id=ACCOUNT, journal_path=self.path, global_catalog=True,
+            )
+            lookup = {"action": "resolve_chat", "username": "project_alerts"}
+            read.return_value = {"thread": thread, "items": [owner]}
+            async with create_connected_server_and_client_session(server) as session:
+                explicit = await session.call_tool("telegram_read", {"operation": lookup})
+                self.assertFalse(explicit.isError, explicit.content)
+                self.assertTrue(explicit.structuredContent["data"]["in_dialogs"])
+
+                follow_up = owner | {"itemId": "follow-up", "position": 2, "text": "Найди тот чат"}
+                earlier = owner | {"runId": "previous"}
+                read.side_effect = lambda *, beforePosition=None, **_: {
+                    "thread": thread, "items": [follow_up if beforePosition is None else earlier],
+                }
+                referenced = await session.call_tool("telegram_read", {"operation": lookup})
+                self.assertFalse(referenced.isError, referenced.content)
+                self.assertEqual(referenced.structuredContent["data"], explicit.structuredContent["data"])
+
+                changed = await session.call_tool("telegram_read", {"operation": lookup | {"username": "other_chat"}})
+                self.assertIn("dialog_reference_unverified", changed.content[0].text)
+                self.assertEqual(self.client.get_entity.await_count, 2)
+
+    async def test_delegated_lookup_checks_attachment_identity_and_account_dialog(self):
+        source = T3CommandSource("http://127.0.0.1:4200/mcp", "test", "thread", None)
+        title = AsyncMock(return_value="Project Alerts")
+        service = AccountOperations(
+            source, ACCOUNT, OperationJournal(self.path), delegate_reads=True, image_title=title,
+        )
+        server = build_server(Status(chat_id=CHAT, first_id=11, last_id=12),
+                              TelethonReader(self.client), operations=service)
+        owner = {
+            "itemId": "owner", "sourceThreadId": "thread", "runId": "active", "position": 1,
+            "type": "user_message", "createdBy": "user", "creationSource": "web",
+            "visibility": "local", "textTruncated": False, "status": "completed",
+            "text": "Готово $telegram-account-mcp\n\nНайди чат ![image.png](t3-context://v1/image/image_header)",
+        }
+        thread = {"threadId": "thread", "projectId": "project", "activeRunId": "active"}
+        dialogs = [tl.Dialog(tl.PeerUser(CHAT), 11, 11, 0, 0, 0, 0, 0, tl.PeerNotifySettings())]
+        requests = []
+
+        def peer_dialog(request):
+            requests.append(request)
+            return SimpleNamespace(dialogs=dialogs)
+
+        main = tl.User(CHAT, access_hash=1, bot=True, first_name="Project Alerts", username="project_alerts")
+        other = tl.User(202, access_hash=1, bot=True, first_name="Other Chat", username="other_chat")
+        self.client.get_entity = AsyncMock(side_effect=lambda peer: (main if peer == "@project_alerts" else other))
+        self.client.handler[fn.messages.GetPeerDialogsRequest] = peer_dialog
+        lookup = {"action": "resolve_chat", "username": "project_alerts"}
+        with patch.object(T3CommandSource, "_read", new_callable=AsyncMock) as read:
+            read.return_value = {"thread": thread, "items": [owner]}
+            async with create_connected_server_and_client_session(server) as session:
+                result = await session.call_tool("telegram_read", {"operation": lookup})
+                self.assertFalse(result.isError, result.content)
+                self.assertEqual(result.structuredContent["data"]["id"], CHAT)
+                self.assertTrue(result.structuredContent["data"]["in_dialogs"])
+                self.assertEqual(result.structuredContent["data"]["telegram_link"], "https://t.me/project_alerts")
+                self.assertEqual(title.await_args.args[1], "image_header")
+                self.assertEqual(requests[0].peers, [tl.InputDialogPeer(tl.InputPeerUser(CHAT, 1))])
+
+                other_result = await session.call_tool("telegram_read", {"operation": lookup | {"username": "other_chat"}})
+                self.assertIn("dialog_reference_unverified", other_result.content[0].text)
+                denied = await session.call_tool("telegram_read", {"operation": {"action": "history", "chat_id": CHAT}})
+                self.assertIn("trusted_owner_approval_unavailable", denied.content[0].text)
+                send = {"action": "send", "chat_id": CHAT, "text": "This was never approved."}
+                denied = await session.call_tool("telegram_apply", {"operation": send})
+                self.assertIn("trusted_owner_approval_unavailable", denied.content[0].text)
+                self.assertEqual(self.client.writes, [])
+                self.assertEqual(len(requests), 1)
+
+                read.return_value = {"thread": thread, "items": [owner | {"creationSource": "mcp"}]}
+                denied = await session.call_tool("telegram_read", {"operation": lookup})
+                self.assertIn("trusted_owner_approval_unavailable", denied.content[0].text)
+                self.assertEqual(len(requests), 1)
+
+                read.return_value = {"thread": thread, "items": [owner]}
+                dialogs.clear()
+                absent = await session.call_tool("telegram_read", {"operation": lookup})
+                self.assertIn("dialog_not_found_in_account", absent.content[0].text)
+                self.assertEqual(len(requests), 2)
+
+                title.return_value = None
+                denied = await session.call_tool("telegram_read", {"operation": lookup})
+                self.assertIn("dialog_reference_unverified", denied.content[0].text)
+                self.assertEqual(len(requests), 2)
+
+                title.return_value = "Project Alerts"
+                dialogs.append(tl.Dialog(tl.PeerUser(CHAT), 11, 11, 0, 0, 0, 0, 0, tl.PeerNotifySettings()))
+                current = owner | {"text": "Найди тот чат", "position": 44, "itemId": "follow-up"}
+                previous = owner | {"runId": "previous", "position": 8, "itemId": "original-photo"}
+                comment = owner | {"runId": "intermediate", "position": 22, "text": "Я пишу обычным текстом."}
+
+                def thread_page(*, beforePosition=None, **_):
+                    if beforePosition is None:
+                        return {"thread": thread, "items": [current]}
+                    if beforePosition == 44:
+                        return {"thread": thread, "items": [comment], "hasMore": True}
+                    self.assertEqual(beforePosition, 22)
+                    return {"thread": thread, "items": [previous], "hasMore": False}
+
+                read.side_effect = thread_page
+                result = await session.call_tool("telegram_read", {"operation": lookup})
+                self.assertFalse(result.isError, result.content)
+                self.assertTrue(result.structuredContent["data"]["in_dialogs"])
+                self.assertEqual(title.await_args.args[0].item_id, "original-photo")
+                self.assertEqual(title.await_args.args[0].direct_run_id, "previous")
+                self.assertEqual(len(requests), 3)
+
+                trusted_previous = previous
+                for change in ({"createdBy": "agent", "creationSource": "mcp"}, {"sourceThreadId": "foreign"}):
+                    previous = trusted_previous | change
+                    denied = await session.call_tool("telegram_read", {"operation": lookup})
+                    self.assertIn("dialog_reference_unverified", denied.content[0].text)
+                self.assertEqual(len(requests), 3)
+
+                previous = trusted_previous
+                comment = comment | {"text": "Стоп. Не ищи этот чат."}
+                denied = await session.call_tool("telegram_read", {"operation": lookup})
+                self.assertIn("dialog_reference_unverified", denied.content[0].text)
+                self.assertEqual(len(requests), 3)
+
+                comment = comment | {"text": "Найди чат @other_chat."}
+                denied = await session.call_tool("telegram_read", {"operation": lookup})
+                self.assertIn("dialog_reference_unverified", denied.content[0].text)
+                self.assertEqual(len(requests), 3)
+
+    async def test_delegated_history_checks_target_limit_and_latest_request(self):
+        source = T3CommandSource("http://127.0.0.1:4200/mcp", "test", "thread", None)
+        service = AccountOperations(source, ACCOUNT, OperationJournal(self.path), delegate_reads=True)
+        server = build_server(Status(chat_id=CHAT, first_id=11, last_id=12),
+                              TelethonReader(self.client), operations=service)
+        owner = {
+            "itemId": "owner", "sourceThreadId": "thread", "runId": "active", "position": 1,
+            "type": "user_message", "createdBy": "user", "creationSource": "web",
+            "visibility": "local", "textTruncated": False, "status": "completed",
+            "text": "Пожалуйста, покажи последние 1 сообщение из чата 101.",
+        }
+        thread = {"threadId": "thread", "projectId": "project", "activeRunId": "active"}
+        history = {"action": "history", "chat_id": CHAT, "limit": 1}
+        with patch.object(T3CommandSource, "_read", new_callable=AsyncMock) as read:
+            read.return_value = {"thread": thread, "items": [owner]}
+            async with create_connected_server_and_client_session(server) as session:
+                result = await session.call_tool("telegram_read", {"operation": history})
+                self.assertFalse(result.isError, result.content)
+                self.assertEqual(len(result.structuredContent["data"]["messages"]), 1)
+
+                for op in (history | {"chat_id": 202}, history | {"limit": 2}):
+                    denied = await session.call_tool("telegram_read", {"operation": op})
+                    self.assertIn("trusted_owner_approval_unavailable", denied.content[0].text)
+
+                read.return_value = {"thread": thread, "items": [owner | {"visibility": "inherited"}]}
+                denied = await session.call_tool("telegram_read", {"operation": history})
+                self.assertIn("trusted_owner_approval_unavailable", denied.content[0].text)
+
+                read.side_effect = [
+                    {"thread": thread, "items": [owner]},
+                    {"thread": thread, "items": [owner, owner | {"itemId": "stop", "position": 2, "text": "Стоп."}]},
+                ]
+                denied = await session.call_tool("telegram_read", {"operation": history})
+                self.assertIn("trusted_owner_approval_unavailable", denied.content[0].text)
+                read.side_effect = None
+
+                read.return_value = {"thread": thread, "items": [owner]}
+                self.client.account_id = 17
+                denied = await session.call_tool("telegram_read", {"operation": history})
+                self.assertIn("trusted_owner_approval_unavailable", denied.content[0].text)
+
     async def test_mcp_rejects_missing_and_changed_authority_and_checks_account(self):
         payload = {"action": "history", "chat_id": 202, "limit": 1}
         args = {"operation": payload}
