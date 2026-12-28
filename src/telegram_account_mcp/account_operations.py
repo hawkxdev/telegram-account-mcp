@@ -1,7 +1,9 @@
 import asyncio
 import json
 import sqlite3
+from collections.abc import Awaitable, Callable
 from contextlib import closing
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -12,7 +14,8 @@ from .account_contract import (
     Edit, Operation, OperationResult, ReadBatch, ReadOperation, SaveAttachment, Send, WriteOperation,
     canonical_operation, command_matches,
 )
-from .t3_source import SourceUnavailable, T3CommandSource
+from .read_intent import ReadIntent, ReadTargetUnverified, delegated_read_intent, previous_dialog_reference
+from .t3_source import OwnerCommand, SourceUnavailable, T3CommandSource
 from .telegram_limits import GuardedTelegramClient, TelegramConnectionUnavailable, TelegramRateLimited
 
 _RECEIPT_FIELDS = {
@@ -108,11 +111,25 @@ class OperationJournal:
             db.execute("DELETE FROM account_attempts WHERE operation_id = ?", (attempt,))
 
 
+@dataclass(frozen=True)
+class ReadAuthorization:
+    identity: str
+    intent: ReadIntent | None = None
+    run_id: str | None = None
+    context_item_id: str | None = None
+
+
 class AccountOperations:
-    def __init__(self, source: T3CommandSource, account_id: int, journal: OperationJournal):
+    def __init__(
+        self, source: T3CommandSource, account_id: int, journal: OperationJournal, *,
+        delegate_reads: bool = False,
+        image_title: Callable[[OwnerCommand, str], Awaitable[str | None]] | None = None,
+    ):
         self.source = source
         self.account_id = account_id
         self.journal = journal
+        self.delegate_reads = delegate_reads
+        self.image_title = image_title
         self._write_lock = asyncio.Lock()
 
     async def check_owner_command(self, operation: Operation, *, start_at: int = 0) -> str:
@@ -127,34 +144,95 @@ class AccountOperations:
             raise PermissionError from None
         if command is None or not command_matches(command.text, self.account_id, operation):
             raise PermissionError
+        return self._command_identity(command)
+
+    def _command_identity(self, command: OwnerCommand) -> str:
         identity = json.dumps((command.project_id, command.thread_id, command.item_id, self.account_id))
         return sha256(identity.encode("utf-8")).hexdigest()
 
-    async def _authorize(self, operation: Operation, client, *, start_at: int = 0) -> str:
-        identity = await self.check_owner_command(operation, start_at=start_at)
+    async def check_owner_read(self, operation: ReadOperation, *, start_at: int = 0) -> ReadAuthorization:
+        if not self.delegate_reads or start_at:
+            return ReadAuthorization(await self.check_owner_command(operation, start_at=start_at))
+        batch = isinstance(operation, ReadBatch)
+        try:
+            command = await self.source.read_current_approval(
+                allow_batch_confirmation=batch, allow_operation_confirmation=not batch,
+                include_direct_run=True,
+            )
+        except SourceUnavailable:
+            raise PermissionError from None
+        if command is None:
+            raise PermissionError
+        identity = self._command_identity(command)
+        if command_matches(command.text, self.account_id, operation):
+            return ReadAuthorization(identity)
+        if command.direct_run_id is None:
+            raise PermissionError
+        intent = delegated_read_intent(command.text, operation)
+        if intent is None:
+            raise PermissionError
+        context = command
+        if intent.references_previous:
+            context, earlier = await self._resolve_dialog_reference(command)
+            intent = replace(intent, target_text=earlier.text, image_id=earlier.image_id)
+            reads = operation.operations if isinstance(operation, ReadBatch) else (operation,)
+            if not all(intent.allows(read) for read in reads):
+                raise ReadTargetUnverified
+        if intent.image_id is not None and not intent.has_explicit_target:
+            title = await self.image_title(context, intent.image_id) if self.image_title is not None else None
+            if not title:
+                raise ReadTargetUnverified
+            intent = replace(intent, image_title=title)
+        return ReadAuthorization(identity, intent, command.direct_run_id, context.item_id)
+
+    async def _resolve_dialog_reference(self, command: OwnerCommand) -> tuple[OwnerCommand, ReadIntent]:
+        try:
+            async for previous in self.source.previous_owner_requests(command):
+                reference = previous_dialog_reference(previous.text)
+                if reference is not None:
+                    return previous, reference
+        except SourceUnavailable:
+            raise ReadTargetUnverified from None
+        raise ReadTargetUnverified
+
+    async def _check_account(self, client) -> None:
         if isinstance(client, GuardedTelegramClient):
             await client.ensure_connected()
         account = await client.get_me()
         if account is None or account.id != self.account_id:
             raise PermissionError
+
+    async def _authorize(self, operation: Operation, client) -> str:
+        identity = await self.check_owner_command(operation)
+        await self._check_account(client)
         return identity
 
-    async def read(self, operation: ReadOperation, client, *, start_at: int = 0) -> OperationResult:
+    async def read(
+        self, operation: ReadOperation, client, *, start_at: int = 0,
+        prechecked: ReadAuthorization | None = None,
+    ) -> OperationResult:
         backend = AccountBackend(client)
         async with asyncio.timeout(18):
-            await self._authorize(operation, client, start_at=start_at)
+            authorization = await self.check_owner_read(operation, start_at=start_at)
+            if prechecked is not None and prechecked != authorization:
+                raise PermissionError
+            await self._check_account(client)
             if not isinstance(operation, ReadBatch):
-                return await backend.read(operation)
-        return await self._read_batch(operation, backend, start_at)
+                return await backend.read(operation, intent=authorization.intent, account_id=self.account_id)
+        return await self._read_batch(operation, backend, start_at, authorization.intent)
 
-    async def _read_batch(self, batch: ReadBatch, backend: AccountBackend, start_at: int) -> OperationResult:
+    async def _read_batch(
+        self, batch: ReadBatch, backend: AccountBackend, start_at: int, intent: ReadIntent | None,
+    ) -> OperationResult:
         results = []
         for index, operation in enumerate(batch.operations[start_at:]):
             if index:
                 await asyncio.sleep(1)
             try:
                 async with asyncio.timeout(18):
-                    result = await backend.read(operation)
+                    result = await backend.read(operation, intent=intent, account_id=self.account_id)
+            except PermissionError:
+                raise
             except OperationRejected:
                 results.append({"action": operation.action, "error": "operation_precondition_failed"})
                 continue
