@@ -195,12 +195,13 @@ class AccountOperations:
             raise ReadTargetUnverified from None
         raise ReadTargetUnverified
 
-    async def _check_account(self, client) -> None:
+    async def _check_account(self, client) -> int:
         if isinstance(client, GuardedTelegramClient):
             await client.ensure_connected()
         account = await client.get_me()
         if account is None or account.id != self.account_id:
             raise PermissionError
+        return account.id
 
     async def _authorize(self, operation: Operation, client) -> str:
         identity = await self.check_owner_command(operation)
@@ -216,13 +217,14 @@ class AccountOperations:
             authorization = await self.check_owner_read(operation, start_at=start_at)
             if prechecked is not None and prechecked != authorization:
                 raise PermissionError
-            await self._check_account(client)
+            account_id = await self._check_account(client)
             if not isinstance(operation, ReadBatch):
-                return await backend.read(operation, intent=authorization.intent, account_id=self.account_id)
-        return await self._read_batch(operation, backend, start_at, authorization.intent)
+                return await backend.read(operation, intent=authorization.intent, account_id=account_id)
+        return await self._read_batch(operation, backend, start_at, authorization.intent, account_id=account_id)
 
     async def _read_batch(
         self, batch: ReadBatch, backend: AccountBackend, start_at: int, intent: ReadIntent | None,
+        *, account_id: int,
     ) -> OperationResult:
         results = []
         for index, operation in enumerate(batch.operations[start_at:]):
@@ -230,7 +232,7 @@ class AccountOperations:
                 await asyncio.sleep(1)
             try:
                 async with asyncio.timeout(18):
-                    result = await backend.read(operation, intent=intent, account_id=self.account_id)
+                    result = await backend.read(operation, intent=intent, account_id=account_id)
             except PermissionError:
                 raise
             except OperationRejected:

@@ -20,6 +20,7 @@ from .account_contract import (
 )
 from .contract import MAX_MESSAGES
 from .read_intent import ReadIntent, ReadTargetUnverified
+from .service import message_links
 from .telegram_limits import GuardedTelegramClient, media_submitted
 
 _PRIVACY_NAMES = {
@@ -71,6 +72,15 @@ def _message_info(message) -> dict:
         "id": message.id, "chat_id": message.chat_id, "text": message.message or "",
         "date": date, "reply_to": reply, "outgoing": bool(message.out), "attachment": file,
         "sha256": fingerprint,
+    }
+
+
+def _event_info(message) -> dict:
+    return {
+        **_message_info(message),
+        "sender_id": message.sender_id,
+        "kind": "service" if isinstance(message, tl.MessageService) else "message",
+        "links": list(message_links(message)),
     }
 
 
@@ -288,7 +298,7 @@ class AccountBackend:
                 self._check_read_target(intent, data, account_id)
                 if op.action == "chat":
                     return OperationResult(action=op.action, state="observed", data=data)
-            data = await self._read_chat(op, peer)
+            data = await self._read_chat(op, peer, account_id=account_id)
         return OperationResult(action=op.action, state="observed", data=data)
 
     @staticmethod
@@ -342,19 +352,27 @@ class AccountBackend:
         }.get(tuple(rules))
         return {"audience": base, "custom_rules": base is None, "sha256": _fingerprint(rules)}
 
-    async def _read_chat(self, op, peer) -> dict:
+    async def _read_chat(self, op, peer, *, account_id: int) -> dict:
         if isinstance(op, History):
             return await self._history(op, peer)
         if isinstance(op, Events):
+            if not account_id:
+                account = await self.client.get_me()
+                if account is None:
+                    raise PermissionError
+                account_id = account.id
             matching = [
-                _message_info(item) async for item in self.client.iter_messages(
+                _event_info(item) async for item in self.client.iter_messages(
                     peer, min_id=op.after_id, reverse=True, limit=op.limit + 1,
                 )
                 if _match_message(item, op.chat_id) and item.id > op.after_id
             ]
             page = matching[:op.limit]
-            return {"events": page, "next_after_id": page[-1]["id"] if page else op.after_id,
-                    "has_more": len(matching) > op.limit}
+            return {
+                "account_id": account_id, "chat_id": op.chat_id,
+                "events": page, "next_after_id": page[-1]["id"] if page else op.after_id,
+                "has_more": len(matching) > op.limit,
+            }
         if isinstance(op, Participants):
             if op.action == "topics":
                 response = await self.client(fn.messages.GetForumTopicsRequest(
